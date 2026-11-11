@@ -5084,6 +5084,49 @@ static float calc_cpu_util (struct perftest_parameters *user_param)
 		return 0;
 }
 
+/*
+ * Smallest (tcompleted[j] - tposted[i]) / (j - i + 1) over posted i <= j and
+ * signalled j: a minimum-density segment problem, solved by binary search on
+ * the answer t. A pair gives at most t iff
+ * tcompleted[j] + (t + 1) * (n - j - 1) < tposted[i] + (t + 1) * (n - i),
+ * so each step keeps a running max of the right side. Posts stamped after
+ * tcompleted[j] are skipped, as their unsigned difference wraps around. Both
+ * arrays are stamped in index order, so the posts left form a prefix that
+ * only grows with j; a slot never stamped stays 0 and has no posts.
+ */
+static cycles_t find_opt_delta(struct perftest_parameters *user_param, int n, cycles_t delta)
+{
+	cycles_t *tcompleted = user_param->tcompleted;
+	cycles_t *tposted = user_param->tposted;
+	int post_list = user_param->post_list;
+	int cq_mod = user_param->cq_mod;
+	cycles_t lo = 0, l, best;
+	int i, j, k, nj;
+
+	/* Signalled j are every cq_mod-th one and the last one, n - 1. */
+	nj = (n - 1) / cq_mod + 1;
+	/* Pair (0, n - 1) bounds t, so (t + 1) * n cannot overflow. */
+	delta = MIN(delta, (tcompleted[n - 1] - tposted[0]) / n);
+
+	while (lo < delta) {
+		l = lo + (delta - lo) / 2 + 1;
+		best = 0;
+		i = 0;
+		for (k = 0; k < nj; k++) {
+			j = MIN(k * cq_mod + cq_mod - 1, n - 1);
+			for (; i <= j && tposted[i] <= tcompleted[j]; i += post_list)
+				best = MAX(best, tposted[i] + l * (n - i));
+			if (tcompleted[j] >= tposted[0] && best > tcompleted[j] + l * (n - j - 1))
+				break;
+		}
+		if (k < nj)
+			delta = l - 1;
+		else
+			lo = l;
+	}
+	return delta;
+}
+
 /******************************************************************************
  *
  ******************************************************************************/
@@ -5115,27 +5158,9 @@ void print_report_bw (struct perftest_parameters *user_param, struct bw_report_d
 	if((user_param->connection_type == DC ||user_param->use_xrc) && user_param->duplex)
 		num_of_qps /= 2;
 
-	if (user_param->noPeak == OFF) {
-		int i, j;
-		cycles_t t;
-		/* Find the peak bandwidth unless asked not to in command line */
-		for (i = 0; i < num_of_calculated_iters * num_of_qps; i += user_param->post_list) {
-			for (j = ROUND_UP(i + 1, user_param->cq_mod) - 1; j < num_of_calculated_iters * num_of_qps;
-					j += user_param->cq_mod) {
-				t = (user_param->tcompleted[j] - user_param->tposted[i]) / (j - i + 1);
-				if (t < opt_delta)
-					opt_delta  = t;
-			}
-
-			/* Handle case where CQE was explicitly signaled on last iteration. */
-			if ((num_of_calculated_iters * num_of_qps) % user_param->cq_mod) {
-				j = num_of_calculated_iters * num_of_qps - 1;
-				t = (user_param->tcompleted[j] - user_param->tposted[i]) / (j - i + 1);
-				if (t < opt_delta)
-					opt_delta  = t;
-			}
-		}
-	}
+	/* Find the peak bandwidth unless asked not to in command line */
+	if (user_param->noPeak == OFF)
+		opt_delta = find_opt_delta(user_param, num_of_calculated_iters * num_of_qps, opt_delta);
 
 	cycles_to_units = get_cpu_mhz(user_param->cpu_freq_f) * 1000000;
 	if ((cycles_to_units == 0 && !user_param->cpu_freq_f)) {
