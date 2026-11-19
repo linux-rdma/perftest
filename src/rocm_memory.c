@@ -29,18 +29,33 @@
 struct rocm_memory_ctx {
 	struct memory_ctx base;
 	int device_id;
+	char *device_bus_id;
 	bool use_dmabuf;
 	bool host_alloc;	/* buffers came from hipHostMalloc() */
 };
 
 
-static int init_rocm(int device_id) {
+static int init_rocm(struct rocm_memory_ctx *rocm_ctx) {
+	int device_id = rocm_ctx->device_id;
 	int deviceCount = 0;
+	char pci_addr[32];
 	hipError_t error = hipGetDeviceCount(&deviceCount);
 
 	if (error != hipSuccess) {
 		printf("hipDeviceGetCount() returned %d\n", error);
 		return FAILURE;
+	}
+
+	if (rocm_ctx->device_bus_id) {
+		printf("Finding PCIe BUS %s\n", rocm_ctx->device_bus_id);
+		error = hipDeviceGetByPCIBusId(&device_id, rocm_ctx->device_bus_id);
+		if (error != hipSuccess) {
+			fprintf(stderr, "hipDeviceGetByPCIBusId failed with error: %d; Failed to get PCI Bus ID (%s)\n",
+				error, rocm_ctx->device_bus_id);
+			return FAILURE;
+		}
+		printf("Picking GPU number %d\n", device_id);
+		rocm_ctx->device_id = device_id;
 	}
 
 	if (device_id >= deviceCount) {
@@ -62,8 +77,12 @@ static int init_rocm(int device_id) {
 	snprintf(archName, 256, "%d", prop.gcnArch);
 #endif
 
-	printf("Using ROCm Device with ID: %d, Name: %s, PCI Bus ID: 0x%x, GCN Arch: %s\n",
-	       device_id, prop.name, prop.pciBusID, archName);
+	if (hipDeviceGetPCIBusId(pci_addr, sizeof(pci_addr), device_id) != hipSuccess)
+		snprintf(pci_addr, sizeof(pci_addr), "%04x:%02x:%02x.0",
+			 prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+
+	printf("Using ROCm Device with ID: %d, Name: %s, PCI Address: %s, GCN Arch: %s\n",
+	       device_id, prop.name, pci_addr, archName);
 
 	return SUCCESS;
 }
@@ -71,7 +90,7 @@ static int init_rocm(int device_id) {
 int rocm_memory_init(struct memory_ctx *ctx) {
 	struct rocm_memory_ctx *rocm_ctx = container_of(ctx, struct rocm_memory_ctx, base);
 
-	if (init_rocm(rocm_ctx->device_id)) {
+	if (init_rocm(rocm_ctx)) {
 		fprintf(stderr, "Couldn't initialize ROCm device\n");
 		return FAILURE;
 	}
@@ -277,6 +296,7 @@ struct memory_ctx *rocm_memory_create(struct perftest_parameters *params) {
 	ctx->base.validation_stop = rocm_validation_stop;
 	ctx->base.validation_destroy = rocm_validation_destroy;
 	ctx->device_id = params->rocm_device_id;
+	ctx->device_bus_id = params->rocm_device_bus_id;
 	ctx->use_dmabuf = params->use_rocm_dmabuf;
 	ctx->host_alloc = false;
 
