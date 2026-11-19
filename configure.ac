@@ -311,10 +311,10 @@ AC_ARG_ENABLE([rocm],
 
 AC_ARG_ENABLE([rocm_dmabuf],
               [AS_HELP_STRING([--enable-rocm-dmabuf],
-                              [Enable ROCm DMABUF feature])
+                              [Enable ROCm DMABUF feature (default: auto-detect when ROCm is enabled)])
               ],
               [],
-              [enable_rocm_dmabuf=no])
+              [enable_rocm_dmabuf=check])
 
 AC_ARG_WITH([rocm],
             [AS_HELP_STRING([--with-rocm=@<:@ROCm installation path@:>@],
@@ -378,6 +378,21 @@ AS_IF([test "x$enable_rocm" = xyes], [
 AM_CONDITIONAL([ROCM], [test x$enable_rocm = xyes])
 AM_CONDITIONAL([ROCM_KERNELS], [test "x$rocm_kernels" = "xyes"])
 AM_CONDITIONAL([ROCM_ARCH_SET], [test "x$ROCM_OFFLOAD_ARCH" != "x"])
+
+# Auto-detect ROCm DMABUF support, like CUDA does: enable it only when ROCm is
+# enabled, rdma-core can register dmabuf MRs and the HSA runtime can export
+# dmabuf handles. An explicit --enable-rocm-dmabuf still fails on a missing piece.
+AS_IF([test "x$enable_rocm_dmabuf" = xcheck], [
+       enable_rocm_dmabuf=no
+       AS_IF([test "x$enable_rocm" = xyes && test "x$HAVE_REG_DMABUF_MR" = xyes], [
+              AC_CHECK_HEADER([hsa/hsa_ext_amd.h],
+                              [AC_CHECK_LIB([hsa-runtime64], [hsa_amd_portable_export_dmabuf],
+                                            [enable_rocm_dmabuf=yes], [])],
+                              [])
+       ])
+       AC_MSG_CHECKING([whether to enable ROCm DMABUF support])
+       AC_MSG_RESULT([$enable_rocm_dmabuf])
+])
 
 AS_IF([test "x$enable_rocm_dmabuf" = xyes], [
        AS_IF([test "x$HAVE_REG_DMABUF_MR" = "xno"],
