@@ -2684,6 +2684,9 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 	} else if (attr.vendor_id == 0x209b) {
 		switch (attr.vendor_part_id) {
 			case 0x1000: dev_fname = TCU1; break;
+			case 0x1001: dev_fname = TCU1_VF; break;
+			case 0x1008: dev_fname = TCUX1; break;
+			case 0x1009: dev_fname = TCUX1_VF; break;
 			default    : dev_fname = UNKNOWN; break;
 		}
 	} else if (attr.vendor_id == 0x1f67) {
