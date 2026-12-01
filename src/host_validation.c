@@ -316,51 +316,1006 @@ static void dv_triage(const struct validation_geometry *g,
 }
 
 /* ======================================================================
- * 2. Validator placement (unpinned baseline; topology/flock added next)
- * ====================================================================== */
+ * 2. Validator placement
+ * ======================================================================
+ *
+ * Several perftest instances often run on one host, one per NIC, and each
+ * starts its own validators.  Deriving a CPU from a thread index hands every
+ * instance the same CPUs, so instead each process claims CPUs through
+ * flock()ed files under a name older and newer builds both agree on.  The
+ * kernel drops those locks when a process dies, so a crash never leaks a
+ * claim, and the files are never unlinked, because unlinking a name another
+ * process still holds open would let two processes each own one CPU.
+ *
+ * There is one policy and no way to ask for another: honour the process
+ * affinity mask, prefer whole physical cores on the NIC's NUMA node, spread
+ * across cache domains, coordinate with other processes, and fall back to
+ * running unpinned inside the allowed mask.
+ */
+
+#define DV_LOCK_PREFIX      "perftest_dv_cpu"
+#define DV_MAX_NBITS        (1 << 20)
+#define DV_SYSFS_NBITS      (16 * 1024)
+
+enum dv_placement {
+	DV_PLACE_EXCLUSIVE = 0,	/* sole claimant of a CPU */
+	DV_PLACE_FLOAT		/* unpinned within a CPU set */
+};
+
+struct dv_slot {
+	enum dv_placement kind;
+	int cpu;	/* EXCLUSIVE only, else -1 */
+	int lock_fd;	/* holds the claim for the process lifetime, -1 if none */
+};
+
+struct dv_cpuset {
+	cpu_set_t *set;
+	size_t bytes;
+	int nbits;
+};
 
 struct dv_affinity {
 	int num;
+	int debug;
+	int numa_node;
+	int nbits;
+	struct dv_slot *slots;
+	struct dv_cpuset float_set;	/* applied to FLOAT slots if non-empty */
+	int have_float_set;
+	struct dv_cpuset main_orig;	/* saved main-thread mask to restore */
+	int have_main_orig;
+	const char *reason;		/* why placement is not exclusive */
+	atomic_int pin_failed;		/* validators set this, not reason */
 };
 
+/* --- CPU set helpers (CPU_ALLOC: logical CPU ids can exceed CPU_SETSIZE) -- */
+
+static void dv_cpuset_release(struct dv_cpuset *cs)
+{
+	if (cs && cs->set) {
+		CPU_FREE(cs->set);
+		cs->set = NULL;
+		cs->bytes = 0;
+		cs->nbits = 0;
+	}
+}
+
+static int dv_cpuset_alloc(struct dv_cpuset *cs, int nbits)
+{
+	cs->set = CPU_ALLOC(nbits);
+	cs->bytes = 0;
+	cs->nbits = 0;
+
+	if (!cs->set)
+		return -1;
+	cs->bytes = CPU_ALLOC_SIZE(nbits);
+	cs->nbits = nbits;
+	CPU_ZERO_S(cs->bytes, cs->set);
+	return 0;
+}
+
+/*
+ * The affinity mask of the calling process, which already reflects cpusets,
+ * taskset, numactl, --cpu_affinity and MPI binding.  Grows the allocation
+ * until the kernel stops complaining, so hosts with more than CPU_SETSIZE
+ * CPUs work.
+ */
+static int dv_get_process_mask(struct dv_cpuset *cs)
+{
+	int nbits;
+
+	for (nbits = CPU_SETSIZE; nbits <= DV_MAX_NBITS; nbits *= 2) {
+		if (dv_cpuset_alloc(cs, nbits) != 0)
+			return -1;
+		if (sched_getaffinity(0, cs->bytes, cs->set) == 0)
+			return 0;
+		dv_cpuset_release(cs);
+		if (errno != EINVAL)
+			return -1;
+	}
+	return -1;
+}
+
+#ifdef __linux__
+
+/* --- sysfs topology --- */
+
+static int dv_read_first_line(const char *path, char *buf, size_t len)
+{
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return -1;
+	if (!fgets(buf, (int)len, f)) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	return 0;
+}
+
+/* Parse a sysfs cpulist ("0-3,8,12-13") into `cs`.  Bits beyond the
+ * allocation are dropped rather than treated as an error: the caller only
+ * ever intersects the result with the process mask. */
+static int dv_parse_cpulist(const char *s, struct dv_cpuset *cs)
+{
+	const char *p = s;
+	int any = 0;
+
+	while (*p) {
+		char *end;
+		long start, stop, cpu;
+
+		while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+
+		start = strtol(p, &end, 10);
+		if (end == p)
+			return -1;
+		p = end;
+
+		if (*p == '-') {
+			p++;
+			stop = strtol(p, &end, 10);
+			if (end == p)
+				return -1;
+			p = end;
+		} else {
+			stop = start;
+		}
+
+		if (start < 0 || stop < start)
+			return -1;
+
+		for (cpu = start; cpu <= stop; cpu++)
+			if (cpu < cs->nbits) {
+				CPU_SET_S((size_t)cpu, cs->bytes, cs->set);
+				any = 1;
+			}
+	}
+	return any ? 0 : -1;
+}
+
+static int dv_read_cpulist_file(const char *path, struct dv_cpuset *cs)
+{
+	char buf[4096];
+
+	if (dv_read_first_line(path, buf, sizeof(buf)) != 0)
+		return -1;
+	return dv_parse_cpulist(buf, cs);
+}
+
+/* Smallest CPU in a domain, used as the domain's identity. */
+static int dv_leader_of(const struct dv_cpuset *domain)
+{
+	int cpu;
+
+	for (cpu = 0; cpu < domain->nbits; cpu++)
+		if (CPU_ISSET_S((size_t)cpu, domain->bytes, domain->set))
+			return cpu;
+	return -1;
+}
+
+static int dv_topology_leader(int cpu, const char *attr, int nbits)
+{
+	char path[256];
+	struct dv_cpuset cs;
+	int leader;
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, attr);
+
+	if (dv_cpuset_alloc(&cs, nbits) != 0)
+		return -1;
+	if (dv_read_cpulist_file(path, &cs) != 0) {
+		dv_cpuset_release(&cs);
+		return -1;
+	}
+	leader = dv_leader_of(&cs);
+	dv_cpuset_release(&cs);
+	return leader;
+}
+
+/*
+ * Leader of the cache domain of `cpu`.  `level` picks a specific cache
+ * level; a negative level means the largest level present, the LLC.
+ * Instruction caches are skipped.
+ */
+static int dv_cache_leader(int cpu, int level, int nbits)
+{
+	int idx;
+	int best_level = -1;
+	int best_leader = -1;
+
+	for (idx = 0; idx < 16; idx++) {
+		char path[256];
+		char buf[64];
+		struct dv_cpuset cs;
+		int this_level, leader;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%d/cache/index%d/level",
+			 cpu, idx);
+		if (dv_read_first_line(path, buf, sizeof(buf)) != 0)
+			continue;
+		this_level = atoi(buf);
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%d/cache/index%d/type",
+			 cpu, idx);
+		if (dv_read_first_line(path, buf, sizeof(buf)) == 0 &&
+		    strncmp(buf, "Instruction", 11) == 0)
+			continue;
+
+		if (level >= 0 && this_level != level)
+			continue;
+		if (level < 0 && this_level <= best_level)
+			continue;
+
+		snprintf(path, sizeof(path),
+			 "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list",
+			 cpu, idx);
+		if (dv_cpuset_alloc(&cs, nbits) != 0)
+			continue;
+		if (dv_read_cpulist_file(path, &cs) == 0) {
+			leader = dv_leader_of(&cs);
+			if (leader >= 0) {
+				best_level = this_level;
+				best_leader = leader;
+			}
+		}
+		dv_cpuset_release(&cs);
+
+		if (level >= 0 && best_leader >= 0)
+			break;
+	}
+	return best_leader;
+}
+
+static int dv_max_node(void)
+{
+	char buf[256];
+	const char *p;
+	int max = -1;
+
+	if (dv_read_first_line("/sys/devices/system/node/possible",
+			       buf, sizeof(buf)) != 0 &&
+	    dv_read_first_line("/sys/devices/system/node/online",
+			       buf, sizeof(buf)) != 0)
+		return -1;
+
+	for (p = buf; *p; p++)
+		if (*p >= '0' && *p <= '9') {
+			char *end;
+			long v = strtol(p, &end, 10);
+
+			if (v > max)
+				max = (int)v;
+			p = end - 1;
+		}
+	return max;
+}
+
+/*
+ * distance[] from `from` to every node, as published by sysfs.  The file has
+ * one entry per online node, and online node IDs may have gaps; a node it
+ * does not cover stays at INT_MAX, the farthest.
+ */
+static int dv_node_distances(int from, int *dist, int ndist)
+{
+	char path[256];
+	char buf[1024];
+	struct dv_cpuset online;
+	const char *p;
+	int node, n = 0;
+
+	for (node = 0; node < ndist; node++)
+		dist[node] = INT_MAX;
+	if (from < 0)
+		return 0;
+
+	snprintf(path, sizeof(path),
+		 "/sys/devices/system/node/node%d/distance", from);
+	if (dv_read_first_line(path, buf, sizeof(buf)) != 0 ||
+	    dv_cpuset_alloc(&online, ndist) != 0)
+		return 0;
+	if (dv_read_cpulist_file("/sys/devices/system/node/online",
+				 &online) != 0)
+		for (node = 0; node < ndist; node++)
+			CPU_SET_S((size_t)node, online.bytes, online.set);
+
+	node = 0;
+	for (p = buf; *p; p++)
+		if (*p >= '0' && *p <= '9') {
+			char *end;
+			long d = strtol(p, &end, 10);
+
+			while (node < ndist &&
+			       !CPU_ISSET_S((size_t)node, online.bytes,
+					    online.set))
+				node++;
+			if (node == ndist)
+				break;
+			dist[node++] = (int)d;
+			n++;
+			p = end - 1;
+		}
+	dv_cpuset_release(&online);
+	return n;
+}
+#endif /* __linux__ */
+
+#ifdef __linux__
+
+/* --- CPU ordering --- */
+
+struct dv_cpu_info {
+	int cpu;
+	int tier;	/* NUMA distance rank from the NIC, 0 = local */
+	int smt_rank;	/* position within the physical core, 0 = first */
+	int deprio;	/* reasons to leave this CPU to somebody else */
+	int l2_slot;	/* position of the core within its L2/cluster domain */
+	int l2_rr;	/* position of the L2 domain within its LLC */
+	int llc_rr;	/* position of the LLC domain within the tier */
+};
+
+/*
+ * Ordering is a plain sort on this key vector.  The last keys vary fastest,
+ * so consecutive picks land in different LLC domains, then in different
+ * L2/cluster domains: validators stream megabytes each, and spreading them
+ * keeps one cache (and, on chiplet parts, one die-to-IO link) from becoming
+ * the bottleneck.  The earlier keys are hard preferences instead: stay on
+ * the NIC's NUMA node, take whole physical cores before SMT siblings, and
+ * leave contended CPUs for last.
+ */
+static int dv_cpu_info_cmp(const void *va, const void *vb)
+{
+	const struct dv_cpu_info *a = va;
+	const struct dv_cpu_info *b = vb;
+	int ka[7], kb[7];
+	int i;
+
+	ka[0] = a->tier;     kb[0] = b->tier;
+	ka[1] = a->smt_rank; kb[1] = b->smt_rank;
+	ka[2] = a->deprio;   kb[2] = b->deprio;
+	ka[3] = a->l2_slot;  kb[3] = b->l2_slot;
+	ka[4] = a->l2_rr;    kb[4] = b->l2_rr;
+	ka[5] = a->llc_rr;   kb[5] = b->llc_rr;
+	ka[6] = a->cpu;      kb[6] = b->cpu;
+
+	for (i = 0; i < 7; i++)
+		if (ka[i] != kb[i])
+			return ka[i] < kb[i] ? -1 : 1;
+	return 0;
+}
+
+struct dv_pair {
+	int group;
+	int value;
+};
+
+static int dv_pair_cmp(const void *va, const void *vb)
+{
+	const struct dv_pair *a = va;
+	const struct dv_pair *b = vb;
+
+	if (a->group != b->group)
+		return a->group < b->group ? -1 : 1;
+	if (a->value != b->value)
+		return a->value < b->value ? -1 : 1;
+	return 0;
+}
+
+/* Sort and de-duplicate in place; returns the surviving count. */
+static int dv_pairs_compact(struct dv_pair *p, int n)
+{
+	int i, w = 0;
+
+	if (n <= 0)
+		return 0;
+	qsort(p, (size_t)n, sizeof(*p), dv_pair_cmp);
+	for (i = 1; i < n; i++)
+		if (p[i].group != p[w].group || p[i].value != p[w].value)
+			p[++w] = p[i];
+	return w + 1;
+}
+
+/* Rank of `value` among the distinct values recorded against `group`. */
+static int dv_pair_rank(const struct dv_pair *p, int n, int group, int value)
+{
+	int lo = 0, hi = n, first;
+
+	while (lo < hi) {
+		int mid = lo + (hi - lo) / 2;
+
+		if (p[mid].group < group)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	first = lo;
+	while (lo < n && p[lo].group == group) {
+		if (p[lo].value == value)
+			return lo - first;
+		lo++;
+	}
+	return 0;
+}
+
+/*
+ * Build the deterministic preference-ordered CPU lists for `mask`:
+ * `val_order` for validators and `dp_order` for the local data-path zone
+ * (reserved so co-located perftest streams never starve each other's main
+ * RDMA threads).  Returns total physical cores in `mask`, or -1 on OOM.
+ */
+static int dv_order_cpus(const struct dv_cpuset *mask, int numa_node,
+			 int *val_order, int *nval_out, int *nval_t0_out,
+			 int *dp_order, int *ndp_out, int max_order)
+{
+	struct dv_cpu_info *info = NULL;
+	struct dv_pair *pairs = NULL;
+	int *node_of = NULL;
+	int *smt_leader = NULL;
+	int *l2_leader = NULL;
+	int *llc_leader = NULL;
+	int *dist = NULL;
+	int *tier_dist = NULL;
+	int ncand = 0, npairs, ntier = 0;
+	int max_node, nbits = mask->nbits;
+	int i, j, cpu, rc = -1;
+	int nphys, nval = 0, nval_t0 = 0, ndp = 0;
+
+	for (cpu = 0; cpu < nbits; cpu++)
+		if (CPU_ISSET_S((size_t)cpu, mask->bytes, mask->set))
+			ncand++;
+	if (ncand == 0)
+		return 0;
+
+	info = calloc((size_t)ncand, sizeof(*info));
+	pairs = calloc((size_t)ncand, sizeof(*pairs));
+	smt_leader = calloc((size_t)ncand, sizeof(*smt_leader));
+	l2_leader = calloc((size_t)ncand, sizeof(*l2_leader));
+	llc_leader = calloc((size_t)ncand, sizeof(*llc_leader));
+	node_of = calloc((size_t)ncand, sizeof(*node_of));
+	if (!info || !pairs || !smt_leader || !l2_leader || !llc_leader ||
+	    !node_of)
+		goto out;
+
+	i = 0;
+	for (cpu = 0; cpu < nbits; cpu++)
+		if (CPU_ISSET_S((size_t)cpu, mask->bytes, mask->set))
+			info[i++].cpu = cpu;
+
+	/* Per-CPU domain identities. */
+	for (i = 0; i < ncand; i++) {
+		cpu = info[i].cpu;
+
+		smt_leader[i] = dv_topology_leader(cpu, "thread_siblings_list",
+						   nbits);
+		if (smt_leader[i] < 0)
+			smt_leader[i] = cpu;
+
+		l2_leader[i] = dv_cache_leader(cpu, 2, nbits);
+		if (l2_leader[i] < 0)
+			l2_leader[i] = dv_topology_leader(cpu,
+							  "cluster_cpus_list",
+							  nbits);
+		if (l2_leader[i] < 0)
+			l2_leader[i] = smt_leader[i];
+
+		llc_leader[i] = dv_cache_leader(cpu, -1, nbits);
+		if (llc_leader[i] < 0)
+			llc_leader[i] = 0;
+
+		node_of[i] = -1;
+	}
+
+	/* smt_rank: how many siblings of this core sort before us. */
+	for (i = 0; i < ncand; i++) {
+		int rank = 0;
+
+		for (j = 0; j < ncand; j++)
+			if (smt_leader[j] == smt_leader[i] &&
+			    info[j].cpu < info[i].cpu)
+				rank++;
+		info[i].smt_rank = rank;
+	}
+
+	/* CPU -> NUMA node, then distance tiers from the NIC's node. */
+	max_node = dv_max_node();
+	if (max_node >= 0) {
+		struct dv_cpuset ncs;
+
+		for (j = 0; j <= max_node; j++) {
+			char path[256];
+
+			snprintf(path, sizeof(path),
+				 "/sys/devices/system/node/node%d/cpulist", j);
+			if (dv_cpuset_alloc(&ncs, nbits) != 0)
+				continue;
+			if (dv_read_cpulist_file(path, &ncs) == 0)
+				for (i = 0; i < ncand; i++)
+					if (CPU_ISSET_S((size_t)info[i].cpu,
+							ncs.bytes, ncs.set))
+						node_of[i] = j;
+			dv_cpuset_release(&ncs);
+		}
+	}
+
+	if (numa_node >= 0 && max_node >= 0) {
+		dist = calloc((size_t)max_node + 1, sizeof(*dist));
+		tier_dist = calloc((size_t)max_node + 1, sizeof(*tier_dist));
+		if (!dist || !tier_dist)
+			goto out;
+
+		if (dv_node_distances(numa_node, dist, max_node + 1) > 0) {
+			/* Distinct distances, ascending: the tier ladder. */
+			for (i = 0; i < ncand; i++) {
+				int d;
+
+				if (node_of[i] < 0 || node_of[i] > max_node)
+					continue;
+				d = dist[node_of[i]];
+				for (j = 0; j < ntier; j++)
+					if (tier_dist[j] == d)
+						break;
+				if (j == ntier)
+					tier_dist[ntier++] = d;
+			}
+			for (i = 0; i < ntier; i++)
+				for (j = i + 1; j < ntier; j++)
+					if (tier_dist[j] < tier_dist[i]) {
+						int t = tier_dist[i];
+
+						tier_dist[i] = tier_dist[j];
+						tier_dist[j] = t;
+					}
+			for (i = 0; i < ncand; i++) {
+				int d;
+
+				if (node_of[i] < 0 || node_of[i] > max_node) {
+					info[i].tier = ntier;
+					continue;
+				}
+				d = dist[node_of[i]];
+				for (j = 0; j < ntier; j++)
+					if (tier_dist[j] == d) {
+						info[i].tier = j;
+						break;
+					}
+			}
+		}
+	}
+
+	/* Round-robin indices, innermost domain first. */
+	for (i = 0; i < ncand; i++) {
+		pairs[i].group = l2_leader[i];
+		pairs[i].value = smt_leader[i];
+	}
+	npairs = dv_pairs_compact(pairs, ncand);
+	for (i = 0; i < ncand; i++)
+		info[i].l2_slot = dv_pair_rank(pairs, npairs, l2_leader[i],
+					       smt_leader[i]);
+
+	for (i = 0; i < ncand; i++) {
+		pairs[i].group = llc_leader[i];
+		pairs[i].value = l2_leader[i];
+	}
+	npairs = dv_pairs_compact(pairs, ncand);
+	for (i = 0; i < ncand; i++)
+		info[i].l2_rr = dv_pair_rank(pairs, npairs, llc_leader[i],
+					     l2_leader[i]);
+
+	for (i = 0; i < ncand; i++) {
+		pairs[i].group = info[i].tier;
+		pairs[i].value = llc_leader[i];
+	}
+	npairs = dv_pairs_compact(pairs, ncand);
+	for (i = 0; i < ncand; i++)
+		info[i].llc_rr = dv_pair_rank(pairs, npairs, info[i].tier,
+					      llc_leader[i]);
+
+	/* Keep the order identical across co-located processes (independent of
+	 * which CPU the main thread happened to start on) so every stream
+	 * agrees on the same validator vs data-path split.  CPU 0 still sorts
+	 * last so interrupts and boot tasks stay off validator cores. */
+	for (i = 0; i < ncand; i++)
+		info[i].deprio = info[i].cpu == 0 ? 1 : 0;
+
+	qsort(info, (size_t)ncand, sizeof(*info), dv_cpu_info_cmp);
+
+	/* One candidate per allowed physical core.  When a cpuset contains only
+	 * one SMT sibling, that sibling has rank 0 within the allowed set and is
+	 * correctly treated as the usable representative of its core. */
+	nphys = 0;
+	for (i = 0; i < ncand; i++)
+		if (info[i].smt_rank == 0)
+			info[nphys++] = info[i];
+
+	/* Reserve the tail quarter (at least one core on the local tier when
+	 * 2+ physical cores are available) for main RDMA threads; skip the
+	 * tail quarter of remote tiers too so spilling validators never invade
+	 * another socket's data-path cores. */
+	for (i = 0; i < nphys; ) {
+		int t = info[i].tier;
+		int s = i, e = i;
+		int m, r;
+
+		while (e < nphys && info[e].tier == t)
+			e++;
+		m = e - s;
+		r = m / 4;
+		if (s == 0 && nphys >= 2 && r < 1)
+			r = 1;
+		for (j = s; j < e - r && nval < max_order; j++) {
+			val_order[nval++] = info[j].cpu;
+			if (s == 0)
+				nval_t0++;
+		}
+		if (s == 0)
+			for (j = e - r; j < e && ndp < max_order; j++)
+				dp_order[ndp++] = info[j].cpu;
+		i = e;
+	}
+
+	*nval_out = nval;
+	*nval_t0_out = nval_t0;
+	*ndp_out = ndp;
+	rc = nphys;
+
+out:
+	free(info);
+	free(pairs);
+	free(smt_leader);
+	free(l2_leader);
+	free(llc_leader);
+	free(node_of);
+	free(dist);
+	free(tier_dist);
+	return rc;
+}
+
+/* --- cross-process CPU claiming --- */
+
+/* Writable directory for the lock files, or NULL when there is none. */
+static const char *dv_lock_dir(void)
+{
+	static const char *cached;
+	static int resolved;
+	const char *candidates[3];
+	int i;
+
+	if (resolved)
+		return cached;
+	resolved = 1;
+
+	candidates[0] = getenv("PERFTEST_LOCK_DIR");
+	candidates[1] = "/dev/shm";
+	candidates[2] = "/tmp";
+
+	for (i = 0; i < 3; i++) {
+		if (!candidates[i] || !candidates[i][0])
+			continue;
+		if (access(candidates[i], W_OK | X_OK) == 0) {
+			cached = candidates[i];
+			return cached;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Claim `cpu`.  Returns a descriptor that holds the claim, or -1 if somebody
+ * else has it.  The descriptor stays open for the lifetime of the process so
+ * the kernel releases the claim on exit, crash or SIGKILL.  The ".0" suffix
+ * is the name other perftest builds lock, so it has to stay.
+ */
+static int dv_claim_cpu(const char *dir, int cpu)
+{
+	char path[512];
+	struct stat st;
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/%s%d.0", dir, DV_LOCK_PREFIX, cpu);
+
+	fd = open(path, O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0666);
+	if (fd < 0)
+		return -1;
+
+	/* Let other runs reach the lock file if our umask cleared bits, but
+	 * only change the permissions on a regular file we own. */
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_nlink == 1 && st.st_uid == geteuid())
+		(void)fchmod(fd, 0666);
+
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Build a cpuset from `n` CPU ids; returns -1 if empty or OOM. */
+static int dv_cpuset_from_list(struct dv_cpuset *cs, int nbits,
+			       const int *cpus, int n)
+{
+	int i;
+
+	if (n <= 0 || dv_cpuset_alloc(cs, nbits) != 0)
+		return -1;
+	for (i = 0; i < n; i++)
+		if (cpus[i] >= 0 && cpus[i] < nbits)
+			CPU_SET_S((size_t)cpus[i], cs->bytes, cs->set);
+	return 0;
+}
+#endif /* __linux__ */
+
+static void dv_slots_init(struct dv_affinity *aff)
+{
+	int i;
+
+	for (i = 0; i < aff->num; i++) {
+		aff->slots[i].kind = DV_PLACE_FLOAT;
+		aff->slots[i].cpu = -1;
+		aff->slots[i].lock_fd = -1;
+	}
+}
+
+/*
+ * Plan placement for `num_validators` threads.  Never fails in a way that
+ * blocks the test: on any error every validator is left unpinned.  Returns
+ * NULL only when out of memory.
+ *
+ * The claims have to be taken as one batch on the main thread, so that
+ * concurrent perftest processes cannot interleave and end up sharing CPUs.
+ */
 static struct dv_affinity *dv_affinity_plan(int num_validators, int numa_node,
 					    int debug)
 {
 	struct dv_affinity *aff;
 
-	(void)numa_node;
-	(void)debug;
 	if (num_validators <= 0)
 		return NULL;
+
 	aff = calloc(1, sizeof(*aff));
-	if (aff)
-		aff->num = num_validators;
+	if (!aff)
+		return NULL;
+	aff->slots = calloc((size_t)num_validators, sizeof(*aff->slots));
+	if (!aff->slots) {
+		free(aff);
+		return NULL;
+	}
+
+	aff->num = num_validators;
+	aff->debug = debug;
+	aff->numa_node = numa_node;
+	aff->nbits = CPU_SETSIZE;
+	dv_slots_init(aff);
+
+#ifdef __linux__
+	{
+		struct dv_cpuset mask;
+		int *val_order = NULL, *dp_order = NULL;
+		int nphys = 0, nval = 0, nval_t0 = 0, ndp = 0;
+		int allowed, desired = num_validators;
+		int claim_limit, claimed = 0, k;
+		const char *dir;
+
+		if (dv_get_process_mask(&mask) != 0) {
+			aff->reason = "CPU affinity mask unavailable";
+			aff->num = 1;
+			return aff;
+		}
+		aff->nbits = mask.nbits;
+		allowed = CPU_COUNT_S(mask.bytes, mask.set);
+
+		if (allowed < 2) {
+			aff->reason = "only one CPU available to this process";
+			aff->num = 1;
+			dv_cpuset_release(&mask);
+			return aff;
+		}
+
+		dir = dv_lock_dir();
+		if (!dir) {
+			aff->reason = "no writable directory for CPU lock files";
+			aff->num = 1;
+			dv_cpuset_release(&mask);
+			return aff;
+		}
+
+		val_order = calloc((size_t)allowed, sizeof(*val_order));
+		dp_order = calloc((size_t)allowed, sizeof(*dp_order));
+		if (val_order && dp_order)
+			nphys = dv_order_cpus(&mask, numa_node,
+					      val_order, &nval, &nval_t0,
+					      dp_order, &ndp, allowed);
+		if (nphys <= 0 || nval <= 0) {
+			aff->reason = "could not read CPU topology";
+			aff->num = 1;
+			free(val_order);
+			free(dp_order);
+			dv_cpuset_release(&mask);
+			return aff;
+		}
+
+		/* Keep fallback validators inside the validator zone too so
+		 * they never spill onto reserved data-path cores. */
+		if (dv_cpuset_from_list(&aff->float_set, mask.nbits, val_order,
+					nval_t0 > 0 ? nval_t0 : nval) == 0)
+			aff->have_float_set = 1;
+
+		/* Move the main RDMA thread into the validator-free data-path
+		 * zone; validator threads override their own affinity in
+		 * dv_affinity_apply(). */
+		if (ndp > 0) {
+			struct dv_cpuset dp_set;
+
+			if (dv_cpuset_from_list(&dp_set, mask.nbits,
+						dp_order, ndp) == 0) {
+				if (pthread_setaffinity_np(pthread_self(),
+							   dp_set.bytes,
+							   dp_set.set) == 0) {
+					aff->main_orig = mask;
+					aff->have_main_orig = 1;
+					mask.set = NULL;
+				}
+				dv_cpuset_release(&dp_set);
+			}
+		}
+
+		/*
+		 * Only exclusive physical-core claims inside the validator
+		 * zone become validators; reduce the count instead of stacking
+		 * shared threads.
+		 */
+		claim_limit = desired < nval ? desired : nval;
+		for (k = 0; k < nval && claimed < claim_limit; k++) {
+			int fd = dv_claim_cpu(dir, val_order[k]);
+
+			if (fd < 0)
+				continue;
+			aff->slots[claimed].kind = DV_PLACE_EXCLUSIVE;
+			aff->slots[claimed].cpu = val_order[k];
+			aff->slots[claimed].lock_fd = fd;
+			claimed++;
+		}
+		if (claimed == 0) {
+			aff->num = 1;
+			aff->reason = "no physical CPU available for an exclusive claim";
+		} else {
+			aff->num = claimed;
+			if (claimed < desired)
+				aff->reason =
+					"validator count reduced to exclusive CPU claims";
+		}
+
+		free(val_order);
+		free(dp_order);
+		dv_cpuset_release(&mask);
+	}
+#else
+	aff->reason = "CPU pinning is only implemented on Linux";
+#endif
 	return aff;
 }
 
+/*
+ * Apply validator `id`'s slot to the calling thread.  Called from the
+ * validator thread itself; downgrades the slot to unpinned if it fails.
+ */
 static void dv_affinity_apply(struct dv_affinity *aff, int id)
 {
+#ifdef __linux__
+	struct dv_slot *slot;
+	struct dv_cpuset one;
+
+	if (!aff || id < 0 || id >= aff->num)
+		return;
+	slot = &aff->slots[id];
+
+	if (slot->kind == DV_PLACE_FLOAT) {
+		if (aff->have_float_set)
+			pthread_setaffinity_np(pthread_self(),
+					       aff->float_set.bytes,
+					       aff->float_set.set);
+		return;
+	}
+
+	if (dv_cpuset_alloc(&one, aff->nbits) != 0)
+		return;
+	CPU_SET_S((size_t)slot->cpu, one.bytes, one.set);
+
+	if (pthread_setaffinity_np(pthread_self(), one.bytes, one.set) != 0) {
+		/* A CPU we cannot actually use must not stay reserved. */
+		if (slot->lock_fd >= 0) {
+			close(slot->lock_fd);
+			slot->lock_fd = -1;
+		}
+		slot->kind = DV_PLACE_FLOAT;
+		slot->cpu = -1;
+		atomic_store(&aff->pin_failed, 1);
+		if (aff->have_float_set)
+			pthread_setaffinity_np(pthread_self(),
+					       aff->float_set.bytes,
+					       aff->float_set.set);
+	}
+	dv_cpuset_release(&one);
+#else
 	(void)aff;
 	(void)id;
+#endif
 }
 
 static void dv_affinity_destroy(struct dv_affinity *aff)
 {
+	int i;
+
+	if (!aff)
+		return;
+
+	for (i = 0; i < aff->num; i++)
+		if (aff->slots[i].lock_fd >= 0) {
+			close(aff->slots[i].lock_fd);
+			aff->slots[i].lock_fd = -1;
+		}
+#ifdef __linux__
+	if (aff->have_main_orig) {
+		pthread_setaffinity_np(pthread_self(),
+				       aff->main_orig.bytes,
+				       aff->main_orig.set);
+		dv_cpuset_release(&aff->main_orig);
+	}
+#endif
+	dv_cpuset_release(&aff->float_set);
+	free(aff->slots);
 	free(aff);
 }
 
+static void dv_count_kinds(const struct dv_affinity *aff, int *excl,
+			   int *floating)
+{
+	int i;
+
+	*excl = *floating = 0;
+	for (i = 0; i < aff->num; i++)
+		if (aff->slots[i].kind == DV_PLACE_EXCLUSIVE)
+			(*excl)++;
+		else
+			(*floating)++;
+}
+
+/* Non-zero when at least one validator did not get a CPU to itself. */
 static int dv_affinity_degraded(const struct dv_affinity *aff)
 {
-	(void)aff;
-	return 0;
+	int excl, floating;
+
+	if (!aff)
+		return 0;
+	dv_count_kinds(aff, &excl, &floating);
+	return aff->reason || floating > 0;
 }
 
 static void dv_affinity_summary(const struct dv_affinity *aff, char *buf,
 				size_t len)
 {
-	(void)aff;
-	if (buf && len)
-		buf[0] = '\0';
+	const char *reason;
+	int excl, floating;
+
+	if (!aff || !buf || len == 0)
+		return;
+
+	reason = aff->reason;
+	if (!reason && atomic_load(&aff->pin_failed))
+		reason = "pinning a validator thread failed";
+	dv_count_kinds(aff, &excl, &floating);
+	snprintf(buf, len,
+		 "%d/%d validator threads have a CPU to themselves "
+		 "(%d unpinned)%s%s",
+		 excl, aff->num, floating,
+		 reason ? ": " : "", reason ? reason : "");
 }
 
 static void dv_affinity_print_map(const struct dv_affinity *aff)
@@ -369,8 +1324,16 @@ static void dv_affinity_print_map(const struct dv_affinity *aff)
 
 	if (!aff)
 		return;
-	for (i = 0; i < aff->num; i++)
-		printf("  Validator[%d]: unpinned\n", i);
+
+	for (i = 0; i < aff->num; i++) {
+		const struct dv_slot *s = &aff->slots[i];
+
+		if (s->kind == DV_PLACE_FLOAT) {
+			printf("  Validator[%d]: unpinned\n", i);
+			continue;
+		}
+		printf("  Validator[%d]: CPU %d (exclusive)\n", i, s->cpu);
+	}
 }
 
 /* ======================================================================
