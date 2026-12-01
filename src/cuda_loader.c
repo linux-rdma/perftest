@@ -59,7 +59,9 @@ int load_cuda_function(void **func_ptr, const char *func_name, int version) {
 }
 
 int load_cuda_library(void) {
-    cuda_handle = dlopen("libcuda.so", RTLD_LAZY);
+    cuda_handle = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!cuda_handle)
+        cuda_handle = dlopen("libcuda.so", RTLD_LAZY);
     if (!cuda_handle) {
         fprintf(stderr, "dlerror: %s\n", dlerror());
         return -1;
