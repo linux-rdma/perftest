@@ -400,6 +400,9 @@ enum ctx_device {
 	CONNECTX10		= 43,
 	BLUEFIELD4              = 44,
 	THEAD_NIC		= 45,
+	TCUX1			= 46,
+	TCU1_VF			= 47,
+	TCUX1_VF		= 48,
 };
 
 /* Units for rate limiter */
