@@ -488,7 +488,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 
 	if (tst == BW) {
 		printf("  -N, --noPeak");
-		printf(" Cancel peak-bw calculation (default with peak up to iters=20000)\n");
+		printf(" Cancel peak-bw calculation (default with peak up to 10000000 messages in total)\n");
 	}
 
 	if (verb == READ || verb == ATOMIC) {
@@ -2551,7 +2551,8 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		}
 	}
 
-	if (user_param->test_type == ITERATIONS && user_param->iters > 20000 && user_param->noPeak == OFF && user_param->tst == BW) {
+	if (user_param->test_type == ITERATIONS && user_param->iters * user_param->num_of_qps > 10000000 &&
+	    user_param->noPeak == OFF && user_param->tst == BW) {
 		printf(" WARNING: BW peak won't be measured in this run.\n");
 		user_param->noPeak = ON;
 	}
