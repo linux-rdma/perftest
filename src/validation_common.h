@@ -2104,48 +2104,6 @@ validation_algorithm_str(enum validation_algorithm algo)
 	}
 }
 
-/* Legacy 3-pattern helpers kept briefly until CUDA plugin ports to sliding-window. */
-#define VALIDATION_PATTERNS_COUNT     3
-#define VALIDATION_PATTERN_0          0x01
-#define VALIDATION_PATTERN_1          0x02
-#define VALIDATION_PATTERN_2          0x03
-
-enum validation_mismatch_type {
-	VALIDATION_MISMATCH_NONE  = 0,
-	VALIDATION_MISMATCH_REAL  = 1,
-	VALIDATION_MISMATCH_RACE  = 2,
-	VALIDATION_MISMATCH_STALE = 3
-};
-
-VALIDATION_INLINE uint8_t validation_cycle_to_pattern(uint64_t cycle)
-{
-	return (uint8_t)(VALIDATION_PATTERN_0 + (cycle % VALIDATION_PATTERNS_COUNT));
-}
-
-VALIDATION_INLINE int validation_is_pattern(uint8_t value)
-{
-	return value >= VALIDATION_PATTERN_0 &&
-	       value < VALIDATION_PATTERN_0 + VALIDATION_PATTERNS_COUNT;
-}
-
-VALIDATION_INLINE enum validation_mismatch_type
-classify_validation_mismatch(uint64_t error_offset, uint64_t chunk_size,
-			     uint64_t payload_size, uint8_t expected,
-			     uint8_t actual, int retry_matched,
-			     const uint8_t fwd[4], int fwd_valid)
-{
-	uint64_t tail_bytes = payload_size * 2;
-	if (tail_bytes < 256)
-		tail_bytes = 256;
-	if (error_offset >= chunk_size - tail_bytes && retry_matched)
-		return VALIDATION_MISMATCH_STALE;
-	if (fwd_valid && actual != expected && validation_is_pattern(actual) &&
-	    actual == fwd[0] && actual == fwd[1] &&
-	    actual == fwd[2] && actual == fwd[3])
-		return VALIDATION_MISMATCH_RACE;
-	return VALIDATION_MISMATCH_REAL;
-}
-
 #ifdef __cplusplus
 }
 #endif

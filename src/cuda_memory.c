@@ -3,6 +3,10 @@
  * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -48,7 +52,7 @@ struct cuda_memory_ctx {
 	bool use_dmabuf;
 	bool use_pcie_mapping;
 	int driver_version;
-	int validation_active;
+	struct validation_instance *validation;
 	int effective_mem_type;
 	struct cuda_vmm_buffer *vmm_list_head;
 };
@@ -237,8 +241,13 @@ int cuda_memory_init(struct memory_ctx *ctx) {
 int cuda_memory_destroy(struct memory_ctx *ctx) {
 	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
 
-	if (cuda_ctx->validation_active) {
+	if (cuda_ctx->validation) {
 		cuda_validation_destroy(ctx);
+		if (cuda_ctx->validation) {
+			fprintf(stderr, "CUDA validation is still running;"
+				" preserving its context and allocations\n");
+			return FAILURE;
+		}
 	}
 
 	if (cuda_ctx->cuContext) {
@@ -633,12 +642,22 @@ int cuda_memory_free_buffer(struct memory_ctx *ctx, int dmabuf_fd, void *addr, u
 }
 
 void *cuda_memory_copy_host_buffer(void *dest, const void *src, size_t size) {
-	p_cuMemcpy((CUdeviceptr)dest, (CUdeviceptr)src, size);
+	CUresult error = p_cuMemcpy((CUdeviceptr)dest, (CUdeviceptr)src, size);
+
+	if (error != CUDA_SUCCESS) {
+		fprintf(stderr, "cuMemcpy failed with error=%d\n", error);
+		return NULL;
+	}
 	return dest;
 }
 
 void *cuda_memory_copy_buffer_to_buffer(void *dest, const void *src, size_t size) {
-	p_cuMemcpyDtoD((CUdeviceptr)dest, (CUdeviceptr)src, size);
+	CUresult error = p_cuMemcpyDtoD((CUdeviceptr)dest, (CUdeviceptr)src, size);
+
+	if (error != CUDA_SUCCESS) {
+		fprintf(stderr, "cuMemcpyDtoD failed with error=%d\n", error);
+		return NULL;
+	}
 	return dest;
 }
 
@@ -694,36 +713,111 @@ static int ensure_kernel_plugin_loaded(void)
 static int cuda_validation_init(struct memory_ctx *ctx,
 				const struct validation_config *cfg)
 {
-	(void)ctx;
-	(void)cfg;
-	(void)ensure_kernel_plugin_loaded;
-	fprintf(stderr, "CUDA sliding-window validation is not yet wired\n");
-	return -1;
+	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
+
+	if (ensure_kernel_plugin_loaded() != 0)
+		return -1;
+
+	if (!p_validation_create) {
+		fprintf(stderr, "Validation plugin not properly loaded\n");
+		return -1;
+	}
+
+	if (cuda_ctx->validation) {
+		fprintf(stderr, "Validation already initialised\n");
+		return -1;
+	}
+
+	cuda_ctx->validation = p_validation_create(cfg, cuda_ctx->device_id);
+	if (!cuda_ctx->validation) {
+		fprintf(stderr, "Failed to create the validation instance\n");
+		return -1;
+	}
+
+	return 0;
 }
 
 static int cuda_validation_start(struct memory_ctx *ctx)
 {
-	(void)ctx;
-	return -1;
+	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
+
+	if (!cuda_ctx->validation || !p_validation_start)
+		return -1;
+
+	if (p_validation_start(cuda_ctx->validation) != 0) {
+		fprintf(stderr, "Failed to launch validation kernel via plugin\n");
+		return -1;
+	}
+	return 0;
 }
 
 static int cuda_validation_stop(struct memory_ctx *ctx,
                                 struct data_validation_result *result)
 {
-	(void)ctx;
-	(void)result;
-	return -1;
+	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
+
+	struct ValidationStats stats;
+
+	if (!cuda_ctx->validation || !result)
+		return -1;
+
+	if (!p_validation_stop || !p_validation_get_stats || !p_validation_get_error) {
+		fprintf(stderr, "Validation plugin functions not available\n");
+		return -1;
+	}
+
+	if (p_validation_stop(cuda_ctx->validation) != 0) {
+		fprintf(stderr, "Validation kernel failed to stop\n");
+		return -1;
+	}
+
+	memset(&stats, 0, sizeof(stats));
+	if (p_validation_get_stats(cuda_ctx->validation, &stats) != 0) {
+		fprintf(stderr, "Failed to retrieve validation statistics\n");
+		return -1;
+	}
+
+	result->chunks_validated = stats.chunks_validated;
+	result->bytes_validated = stats.bytes_validated;
+	result->errors_found = stats.errors_found;
+	result->passed = (stats.errors_found == 0) ? 1 : 0;
+
+	result->markers_scanned = stats.markers_scanned;
+	result->markers_hit = stats.markers_hit;
+	result->skipped_steps = stats.skipped_steps;
+	result->queue_full_drops = stats.queue_full_drops;
+	result->stale_work_skips = stats.stale_work_skips;
+	result->unverified_chunks = stats.unverified_chunks;
+	result->unverified_bytes = stats.unverified_bytes;
+	result->late_writes = stats.late_writes;
+
+	if (!result->passed &&
+	    p_validation_get_error(cuda_ctx->validation,
+				   &result->error) != 0) {
+		fprintf(stderr, "Failed to retrieve validation error details\n");
+		return -1;
+	}
+
+	return 0;
 }
 
 static void cuda_validation_destroy(struct memory_ctx *ctx)
 {
 	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
 
-	if (cuda_ctx->validation_active) {
-		if (p_validation_destroy) {
-			p_validation_destroy();
+	if (cuda_ctx->validation) {
+		if (p_validation_is_running &&
+		    p_validation_is_running(cuda_ctx->validation)) {
+			if (!p_validation_stop ||
+			    p_validation_stop(cuda_ctx->validation) != 0) {
+				fprintf(stderr, "Refusing to destroy a running"
+					" validation kernel\n");
+				return;
+			}
 		}
-		cuda_ctx->validation_active = 0;
+		if (p_validation_destroy)
+			p_validation_destroy(cuda_ctx->validation);
+		cuda_ctx->validation = NULL;
 	}
 }
 
@@ -750,7 +844,7 @@ struct memory_ctx *cuda_memory_create(struct perftest_parameters *params) {
 	ctx->gpu_touch = params->gpu_touch;
 	ctx->stop_touch_gpu_kernel_flag = NULL;
 	ctx->mem_type = params->cuda_mem_type;
-	ctx->validation_active = 0;
+	ctx->validation = NULL;
 	ctx->effective_mem_type = -1;
 
 	return &ctx->base;
