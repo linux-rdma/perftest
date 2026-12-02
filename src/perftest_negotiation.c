@@ -2,6 +2,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <infiniband/verbs.h>
 
 #include "perftest_negotiation.h"
@@ -9,6 +14,208 @@
 #ifdef HAVE_MLX5DV
 	#include <infiniband/mlx5dv.h>
 #endif
+
+#define VALIDATION_FALLBACK_LINK_BPS (800ULL * 1000 * 1000 * 1000)
+#define VALIDATION_ESTIMATED_MAX_GPU_WORKERS 32u
+#define VALIDATION_GPU_RING_TARGET_NS (16ULL * 1000 * 1000)
+
+static bool validation_is_gpu_memory(enum memory_type mem_type)
+{
+	return mem_type == MEMORY_CUDA || mem_type == MEMORY_ROCM;
+}
+
+static uint64_t validation_gpu_ring_target_ns(uint64_t chunk_bytes)
+{
+	uint64_t target = (VALIDATION_GPU_RING_TARGET_NS * chunk_bytes +
+			   VALIDATION_MAX_CHUNK_BYTES - 1u) /
+			  VALIDATION_MAX_CHUNK_BYTES;
+
+	return target < VALIDATION_RING_TARGET_NS
+		? VALIDATION_RING_TARGET_NS : target;
+}
+
+static uint64_t validation_rate_limit_bps(
+	const struct perftest_parameters *user_param)
+{
+	double bps = 0.0;
+
+	if (user_param->rate_limit <= 0)
+		return 0;
+
+	switch (user_param->rate_units) {
+	case GIGA_BIT_PS:
+		bps = user_param->rate_limit * 1000000000.0;
+		break;
+	case MEGA_BYTE_PS:
+		bps = user_param->rate_limit * 1048576.0 * 8.0;
+		break;
+	case PACKET_PS:
+		bps = user_param->rate_limit * user_param->size * 8.0;
+		break;
+	default:
+		return 0;
+	}
+
+	if (bps <= 0.0 || bps >= (double)UINT64_MAX)
+		return 0;
+	return (uint64_t)bps;
+}
+
+static uint64_t validation_link_bps(
+	const struct pingpong_context *ctx,
+	const struct perftest_parameters *user_param)
+{
+	char path[512], units[32] = {0};
+	double rate = 0.0;
+	uint64_t bps = VALIDATION_FALLBACK_LINK_BPS;
+	uint64_t limited;
+	FILE *fp;
+
+	snprintf(path, sizeof(path), "%s/ports/%d/rate",
+		 ctx->context->device->ibdev_path, user_param->ib_port);
+	fp = fopen(path, "r");
+	if (fp) {
+		if (fscanf(fp, "%lf %31s", &rate, units) == 2 && rate > 0.0) {
+			if (strncmp(units, "Gb", 2) == 0)
+				bps = (uint64_t)(rate * 1000000000.0);
+			else if (strncmp(units, "Mb", 2) == 0)
+				bps = (uint64_t)(rate * 1000000.0);
+		}
+		fclose(fp);
+	}
+
+	limited = validation_rate_limit_bps(user_param);
+	if (limited && limited < bps)
+		bps = limited;
+	return bps;
+}
+
+static uint32_t validation_local_workers(
+	const struct perftest_parameters *user_param)
+{
+	uint32_t workers, mode_max;
+	long allowed = 0;
+
+	if (validation_is_gpu_memory(user_param->memory_type)) {
+		workers = (uint32_t)user_param->num_of_qps * 2u;
+		if (workers < 4u)
+			workers = 4u;
+		if (workers > VALIDATION_ESTIMATED_MAX_GPU_WORKERS)
+			workers = VALIDATION_ESTIMATED_MAX_GPU_WORKERS;
+		return workers;
+	}
+
+#ifdef __linux__
+	{
+		cpu_set_t mask;
+
+		CPU_ZERO(&mask);
+		if (sched_getaffinity(0, sizeof(mask), &mask) == 0)
+			allowed = CPU_COUNT(&mask);
+	}
+#endif
+	if (allowed <= 0)
+		allowed = sysconf(_SC_NPROCESSORS_ONLN);
+
+	workers = (uint32_t)user_param->num_of_qps *
+		(user_param->verb == READ ? 3u : 2u);
+	if (workers < 4u)
+		workers = 4u;
+	mode_max = user_param->verb == READ ? 12u : 8u;
+	if (workers > mode_max)
+		workers = mode_max;
+	if (allowed > 1 && workers > (uint32_t)allowed / 2u)
+		workers = (uint32_t)allowed / 2u;
+	if (workers == 0)
+		workers = 1;
+	return workers;
+}
+
+static int validation_apply_ring_depth(struct perftest_parameters *user_param,
+				       uint32_t chunks)
+{
+	if (validation_derive_geometry_with_chunks(
+		    &user_param->dv_geom, (uint64_t)user_param->size,
+		    (uint32_t)user_param->tx_depth,
+		    (uint32_t)user_param->num_of_qps, chunks) != 0)
+		return FAILURE;
+
+	user_param->dv_ring_chunks_required = chunks;
+	return SUCCESS;
+}
+
+static int validation_prepare_local_ring(
+	struct pingpong_context *ctx,
+	struct perftest_parameters *user_param)
+{
+	uint32_t chunks, floor_chunks;
+	uint64_t link_bps;
+
+	if (!validation_is_async(user_param->data_validation))
+		return SUCCESS;
+
+	link_bps = validation_link_bps(ctx, user_param);
+	if (validation_required_chunks_per_qp(
+		    &user_param->dv_geom,
+		    user_param->verb == READ, link_bps,
+		    validation_local_workers(user_param),
+		    validation_is_gpu_memory(user_param->memory_type)
+			    ? validation_gpu_ring_target_ns(
+				      user_param->dv_geom.chunk_bytes)
+			    : VALIDATION_RING_TARGET_NS,
+		    &chunks) != 0) {
+		fprintf(stderr, " --data_validation cannot satisfy the ring reuse"
+			" target for this link and geometry\n");
+		return FAILURE;
+	}
+
+	/* The static depth force_dependecies() derived is known to fit; if
+	 * the source budget cannot take the full target, settle for the
+	 * deepest ring between the two that it can. */
+	floor_chunks = user_param->dv_geom.chunks_per_qp;
+	while (floor_chunks < chunks) {
+		uint32_t mid = floor_chunks + (chunks - floor_chunks + 1u) / 2u;
+
+		if (validation_apply_ring_depth(user_param, mid) == SUCCESS)
+			floor_chunks = mid;
+		else
+			chunks = mid - 1u;
+	}
+
+	if (validation_apply_ring_depth(user_param, chunks) != SUCCESS) {
+		fprintf(stderr, " --data_validation cannot build the locally"
+			" required ring geometry (%u chunks/QP)\n", chunks);
+		return FAILURE;
+	}
+	return SUCCESS;
+}
+
+static void validation_print_geometry(
+	const struct perftest_parameters *user_param)
+{
+	const struct validation_geometry *g = &user_param->dv_geom;
+
+	if (!user_param->data_validation_debug)
+		return;
+
+	printf(VALIDATION_LOG_PREFIX " geometry: msg=%lu stride=%lu"
+	       " ops_per_chunk=%u (tx_depth=%d)"
+	       " chunk=%lu chunks_per_qp=%u slots_per_qp=%u"
+	       " ring=%lu source=%lu steps=%u/%u/%u/%u"
+	       " mul=%08x lap_delta=%08x %s sig=%08x\n",
+	       (unsigned long)g->msg_bytes,
+	       (unsigned long)g->slot_stride,
+	       g->ops_per_chunk, user_param->tx_depth,
+	       (unsigned long)g->chunk_bytes,
+	       g->chunks_per_qp, g->slots_per_qp,
+	       (unsigned long)(g->qp_ring_bytes * g->num_qps),
+	       (unsigned long)g->source_bytes,
+	       g->src_lap_step, g->src_band_step,
+	       g->src_qp_step, g->src_slot_step,
+	       g->mul, g->lap_delta,
+	       g->dense ? "dense" : "per-message",
+	       g->signature);
+}
 
 /******************************************************************************
  * Chunked transport: send/receive an arbitrarily sized byte stream as a sequence
@@ -340,6 +547,96 @@ static int compare_max_qp_rd_atom(const char *name, void *local_value, void *rem
 	return SUCCESS;
 }
 
+static int resolve_validation_ring(const char *name, void *local_value,
+				   void *remote_value, char **return_values,
+				   struct perftest_parameters *user_param,
+				   CompareType type)
+{
+	uint32_t local_chunks = (uint32_t)ntoh_int(*(int *)local_value);
+	uint32_t remote_chunks = (uint32_t)ntoh_int(*(int *)remote_value);
+	uint32_t chunks = local_chunks > remote_chunks
+			 ? local_chunks : remote_chunks;
+
+	(void)name;
+	(void)return_values;
+	(void)type;
+
+	if (!local_chunks || !remote_chunks ||
+	    chunks > VALIDATION_MAX_CHUNKS_PER_QP ||
+	    validation_apply_ring_depth(user_param, chunks) != SUCCESS) {
+		fprintf(stderr, " --data_validation: cannot resolve negotiated"
+			" ring depth local=%u remote=%u\n",
+			local_chunks, remote_chunks);
+		return FAILURE;
+	}
+	return SUCCESS;
+}
+
+/******************************************************************************
+ * Data validation capability resolution
+ ******************************************************************************/
+
+static struct validation_wire_caps validation_local_caps(
+	const struct perftest_parameters *user_param)
+{
+	return (struct validation_wire_caps) {
+		.magic = VALIDATION_WIRE_MAGIC,
+		.caps = VALIDATION_CAPS_LOCAL,
+		.window_version = VALIDATION_WINDOW_VERSION,
+		.byte_order = validation_byte_order(),
+		.algorithm = VALIDATION_ALGO_WINDOW,
+		.signature = user_param->dv_geom.signature,
+	};
+}
+
+/*
+ * Confirm that the peer speaks the same validation payload, before anything
+ * is allocated.
+ *
+ * A peer missing the version or ring-depth key is refused before this exchange.
+ */
+static int resolve_data_validation(struct perftest_comm *comm,
+				   struct perftest_parameters *user_param)
+{
+	struct validation_wire_caps local =
+		validation_local_caps(user_param);
+	struct validation_wire_caps peer;
+	uint8_t local_wire[VALIDATION_WIRE_BYTES];
+	uint8_t peer_wire[VALIDATION_WIRE_BYTES];
+	enum validation_resolve_status status;
+
+	validation_caps_encode(&local, local_wire);
+
+	if (ctx_xchg_data(comm, local_wire, peer_wire,
+			  sizeof(local_wire)) != 0) {
+		fprintf(stderr, " --data_validation: failed to exchange final"
+			" validation capabilities\n");
+		return FAILURE;
+	}
+
+	validation_caps_decode(peer_wire, &peer);
+
+	status = validation_check_peer_caps(&local, &peer);
+	if (status != VALIDATION_RESOLVE_OK) {
+		fprintf(stderr, " --data_validation: %s\n",
+			validation_resolve_status_str(status));
+		return FAILURE;
+	}
+
+	return SUCCESS;
+}
+
+static bool negotiation_key_received(const CompareFunction *compare_functions,
+				     int num_compare, const char *name)
+{
+	int i;
+
+	for (i = 0; i < num_compare; i++)
+		if (strcmp(compare_functions[i].name, name) == 0)
+			return compare_functions[i].received;
+	return false;
+}
+
 #ifdef HAVE_MLX5DV
 static int compare_mlx5dv(const char *name, void *local_value, void *remote_value, char **return_values,
 						  struct perftest_parameters *user_param, CompareType type)
@@ -363,14 +660,26 @@ static int compare_mlx5dv(const char *name, void *local_value, void *remote_valu
  ******************************************************************************/
 int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, struct perftest_parameters *user_param)
 {
-	if (atof(user_param->rem_version) < 6.28)
+	if (atof(user_param->rem_version) < 6.28) {
+		if (validation_is_async(user_param->data_validation)) {
+			fprintf(stderr, " --data_validation: the peer runs"
+				" perftest %s; %s\n", user_param->rem_version,
+				VALIDATION_INCOMPATIBLE_MSG);
+			return FAILURE;
+		}
 		return SUCCESS;
+	}
 
 	struct ibv_device_attr dev_attr;
 	if (ibv_query_device(ctx->context, &dev_attr)) {
 		fprintf(stderr, " Failed to query device attributes\n");
 		return FAILURE;
 	}
+
+	/* A depth of 0 makes both peers refuse the ring below, rather than
+	 * leaving the peer waiting in the exchange. */
+	if (validation_prepare_local_ring(ctx, user_param) != SUCCESS)
+		user_param->dv_ring_chunks_required = 0;
 
 	/* Fill local parameters */
 	struct perftest_parameters_negotiate local_params = {
@@ -391,10 +700,14 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 		.no_enhanced_reorder = hton_int(user_param->no_enhanced_reorder),
 		.sig_offload = hton_int(user_param->sig_offload),
 		.data_validation = hton_int(user_param->data_validation),
+		.data_validation_version =
+			hton_int((int)VALIDATION_WINDOW_VERSION),
 		.validation_fill = hton_int(user_param->validation_fill),
 		.max_qp_rd_atom = hton_int(dev_attr.max_qp_rd_atom),
 		.tx_depth = hton_int(user_param->tx_depth),
 		.duplex = hton_int(user_param->duplex),
+		.dv_ring_chunks =
+			hton_int((int)user_param->dv_ring_chunks_required),
 	};
 
 	#ifdef HAVE_MLX5DV
@@ -437,9 +750,13 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 		COMPARE(compare, no_enhanced_reorder, INT, true, ((char *[]){"OFF", "ON"})),
 		COMPARE(compare, sig_offload, INT, true, ((char *[]){"OFF", "ON"})),
 		COMPARE(compare, data_validation, INT, true, ((char *[]){"NONE", "ASYNC", "SYNC"})),
+		COMPARE(compare, data_validation_version, INT,
+			validation_is_async(user_param->data_validation), NULL),
 		COMPARE(compare, validation_fill, INT, true, ((char *[]){"NONE", "RANDOM", "SERIAL", "PATTERN"})),
 		COMPARE(compare, tx_depth, INT, true, NULL),
 		COMPARE(compare_max_qp_rd_atom, max_qp_rd_atom, INT, user_param->connection_type != DC, NULL),
+		COMPARE(resolve_validation_ring, dv_ring_chunks, INT,
+			validation_is_async(user_param->data_validation), NULL),
 
 		#ifdef HAVE_MLX5DV
 		COMPARE(compare_mlx5dv, mlx5dv_comp_mask, UINT64, dev_attr.vendor_id == MLNX_VENDOR_ID, NULL),
@@ -463,9 +780,12 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 
 		remote_version = ntoh_int(remote_version);
 		if (remote_version != NEGOTIATION_VERSION) {
-			fprintf(stderr, " Negotiation version mismatch: local=%d, remote=%d, skipping negotiation\n",
+			/* Without an agreed table there is no way to tell a
+			 * harmless difference from one that would corrupt the
+			 * run, so refuse rather than guess. */
+			fprintf(stderr, " Negotiation version mismatch: local=%d, remote=%d\n",
 					NEGOTIATION_VERSION, remote_version);
-			return SUCCESS;
+			return FAILURE;
 		}
 
 		if (negotiate_params_kv_string(comm, compare_functions, num_compare))
@@ -476,12 +796,34 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 	for (i = 0; i < num_compare; i++) {
 		CompareFunction *cf = &compare_functions[i];
 
-		if (!cf->received || !cf->cond)
+		if (!cf->received || !cf->cond || !cf->compare_func)
 			continue;
 
 		if (cf->compare_func(cf->name, cf->local_value, cf->remote_value, cf->return_values,
 							 user_param, cf->type) == FAILURE)
 			return FAILURE;
+	}
+
+	/* Last, because the capability record covers the geometry and wants
+	 * the agreed -s / -t / -q to have been checked first. */
+	if (validation_is_async(user_param->data_validation)) {
+		if (!negotiation_key_received(compare_functions, num_compare,
+					      "data_validation_version")) {
+			fprintf(stderr, " --data_validation: the peer did not"
+				" advertise data_validation_version; %s\n",
+				VALIDATION_INCOMPATIBLE_MSG);
+			return FAILURE;
+		}
+		if (!negotiation_key_received(compare_functions, num_compare,
+					      "dv_ring_chunks")) {
+			fprintf(stderr, " --data_validation: the peer did not"
+				" advertise a validation protocol; %s\n",
+				VALIDATION_INCOMPATIBLE_MSG);
+			return FAILURE;
+		}
+		if (resolve_data_validation(comm, user_param) != SUCCESS)
+			return FAILURE;
+		validation_print_geometry(user_param);
 	}
 
 	return SUCCESS;

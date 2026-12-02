@@ -758,6 +758,7 @@ struct perftest_parameters {
 	enum validation_type		data_validation;
 	int				data_validation_debug;
 	struct validation_geometry	dv_geom;  /* the one source of layout truth */
+	uint32_t			dv_ring_chunks_required;
 	enum validation_mode		validation_mode;
 	cpu_set_t			cpu_affinity;     /* CPU mask for affinity */
 	int				numa_node;

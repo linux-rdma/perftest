@@ -60,9 +60,12 @@ struct perftest_parameters_negotiate {
 	int no_enhanced_reorder;
 	int sig_offload;
 	int data_validation;
+	/* Independent async protocol revision, not the perftest package version. */
+	int data_validation_version;
 	int validation_fill;
 	int max_qp_rd_atom;
 	int duplex;
+	int dv_ring_chunks;
 
 #ifdef HAVE_MLX5DV
 	uint64_t mlx5dv_comp_mask;
@@ -83,10 +86,16 @@ typedef struct {
 
 /* Negotiates parameters and capabilities between server and client.
  *
- * Peers older than 6.28 are silently skipped (return SUCCESS without exchange).
- * Peers <= 6.29 use the legacy fixed-struct wire format.
- * Peers >= 6.30 first exchange NEGOTIATION_VERSION; on match they exchange
- * a "name=hexbytes;..." KV string, on mismatch the negotiation is skipped.
+ * Peers older than 6.28 exchange nothing, because they would not understand
+ * any of this.  Peers <= 6.29 use the legacy fixed-struct wire format.
+ * Peers >= 6.30 first exchange NEGOTIATION_VERSION and then a
+ * "name=hexbytes;..." KV string; unknown keys are ignored, so a key added
+ * later costs nothing, and a key the peer did not send is simply not
+ * compared.
+ *
+ * With --data_validation=async this also resolves which validation payload
+ * the two peers will use and may re-derive user_param->dv_geom for it, so
+ * it has to run before anything is sized from that geometry.
  *
  * Returns SUCCESS / FAILURE. */
 int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, struct perftest_parameters *user_param);
