@@ -435,24 +435,34 @@ Special feature detailed explanation in tests:
 
   8. Data Validation (--data_validation)
           Real-time validation of RDMA data transfers during ib_write_bw and ib_read_bw.
-          The receiver verifies that every byte matches the expected pattern, detecting
-          corruption, DMA races, and stale data during RDMA WRITE or READ operations.
+          Every message is sent from a different offset into a long counting
+          sequence, so the receiver can tell not only whether a word is wrong but
+          which offset it came from: corruption, misplaced data and data that never
+          arrived are reported as distinct outcomes rather than one generic
+          failure. Bytes the sender overwrote while they were being checked are
+          reported as unverified and left out of the validated byte count, so a
+          passing run reports what it did check. Marker generations skipped
+          before observation and a final incomplete chunk have no byte count and
+          remain outside that coverage total.
+
+          Both sides must agree on the payload, so it is negotiated before any
+          resource is allocated, and a peer that cannot speak it is refused with
+          an explanation rather than run against and reported on misleadingly.
+          The window payload and adaptive-ring protocol carry an independent
+          `data_validation_version` negotiation parameter. Package versions may
+          differ when both peers advertise the same validation protocol.
 
       Supported memory backends:
-          - Host memory: Uses SIMD-accelerated validators (AVX-512, AVX2, SSE4.2,
-            or ARM NEON, selected at compile time). Multiple NUMA-aware validator
-            threads poll markers and scan data in parallel.
+          - Host memory: multiple NUMA-aware validator threads poll markers and
+            scan data in parallel, using the widest scan path the running CPU
+            supports (chosen at startup, not at build time).
           - GPU memory (--use_cuda): Uses a CUDA kernel plugin (libperftest_kernels.so)
             that is auto-detected and built when the CUDA Toolkit is present.
             Use --disable-cudart at configure time to skip it explicitly.
 
       Build:
-          - Host validation is always built (no extra dependencies).
-          - Host SIMD support is selected when perftest is configured and built.
-            If a binary built on an AVX2-capable system is run on a system that
-            lacks AVX2 but supports SSE4.2, host --data_validation may be
-            unavailable. Rebuild perftest on the target system so configure can
-            select the supported SSE4.2 validation path.
+          - Host validation is always built (no extra dependencies), and the scan
+            path is selected at runtime, so one binary runs everywhere.
           - GPU validation is auto-detected: if cuda.h and libcudart are found,
             configure builds libperftest_kernels.so automatically.
           - Runtime: perftest loads the GPU plugin via dlopen — binaries run on
@@ -463,17 +473,22 @@ Special feature detailed explanation in tests:
           - RC connection type (uses RDMA FETCH_AND_ADD for signaling)
           - Bandwidth tests only (ib_write_bw, ib_read_bw)
           - tx_depth >= 32 (-t), must be the same on both sides
-          - HW with SIMD support (AVX2/NEON/SSE42)
+          - The same data-validation protocol version on both sides
 
       Memory Layout:
           The feature allocates a unified validation buffer:
 
-          Total = 3 * payload_size                                 (pattern buffers)
-                + num_qps * chunks_per_qp * 8                     (tail markers)
-                + num_qps * chunks_per_qp * chunk_size * payload   (receive slots)
-                + num_qps * chunks_per_qp * 8                     (atomic returns, READ mode)
+          Total = source sequence                                  (read by the sender)
+                + num_qps * chunks_per_qp * 8                      (tail markers)
+                + num_qps * slots_per_qp * payload                 (receive slots)
+                + num_qps * chunks_per_qp * 8                      (atomic returns, READ mode)
 
-          chunk_size and chunks_per_qp are derived automatically from tx_depth.
+          The chunk size is derived from tx_depth. Each peer proposes a ring depth
+          from link rate and local validator capacity; the larger proposal is
+          negotiated before allocation. The reuse target is 1ms for host memory
+          and 16ms for GPU memory. Full 32-bit words identify a unique
+          source offset. A 1-3 byte message/tail is masked and is not globally
+          source-unique; --data_validation_debug prints the final geometry.
 
       Performance Notes:
           - Some bandwidth degradation is expected when data validation is enabled,
@@ -492,10 +507,24 @@ Special feature detailed explanation in tests:
             kernels from different processes can compete for the same CPU cores,
             GPU, memory bandwidth, and PCIe resources. If validation falls behind
             the sender, some completed chunks may be reported as skipped or stale
-            validation work; this reduces validation coverage and can affect the
-            reliability of correctness results. For best correctness coverage and
-            stable performance, avoid sharing the same CPU/GPU resources between
-            concurrent data-validation runs.
+            validation work; this reduces validation coverage, but never turns
+            into a false failure: a chunk the sender has already come back around
+            to is counted as a race rather than checked.
+            Host validator threads spread themselves across CPUs and coordinate
+            with the other perftest processes on the host, so concurrent runs do
+            not collide. Each thread takes one CPU from the set this process may
+            use, so taskset, numactl, cgroup cpusets and MPI binding are all
+            honoured; the NIC's NUMA node, whole physical cores over SMT
+            siblings, and a spread across cache domains are preferred. Claims are
+            coordinated between processes with lock files under /dev/shm
+            (override with $PERFTEST_LOCK_DIR), and the kernel releases them if a
+            process dies. The target is two threads per QP under WRITE and
+            three under READ, capped at 8 (WRITE) or 12 (READ). The actual
+            count is reduced to exclusively claimable physical cores from the
+            process affinity mask, with one core reserved for the benchmark;
+            validators are not stacked on shared CPUs. An idle validator backs off in
+            proportion to the gap it has measured between chunks, so it leaves
+            the CPU to validators that do have data.
 
       Command-line Examples:
 
@@ -521,12 +550,16 @@ Special feature detailed explanation in tests:
           Server: ./ib_write_bw -d mlx5_0 --data_validation -s 500000000 -n 100 --mr_iova=0x100000000
           Client: ./ib_write_bw -d mlx5_0 --data_validation -s 500000000 -n 100 --mr_iova=0x100000000 <server_ip>
 
+          # Confine the run, validator threads included, to an explicit CPU set
+          Server: taskset -c 8-15 ./ib_write_bw -d mlx5_0 --data_validation -t 128
+          Client: taskset -c 8-15 ./ib_write_bw -d mlx5_0 --data_validation -t 128 <server_ip>
+
           # With debug output (shows per-thread stats, marker distribution, SIMD path)
           Server: ./ib_write_bw -d mlx5_0 --data_validation --data_validation_debug -t 128
           Client: ./ib_write_bw -d mlx5_0 --data_validation --data_validation_debug -t 128 <server_ip>
 
       Incompatible Options:
-          --data_validation cannot be used with:
+          --data_validation=async cannot be used with:
             - -a (run all sizes)
             - --post_list > 1
             - --run_infinitely
@@ -534,7 +567,12 @@ Special feature detailed explanation in tests:
             - --gpu_touch
             - --use-null-mr
             - --payload_file_path (payload modification)
+            - -O / --dualport
+            - -I / --inline_size
+            - CUDA --cuda_mem_type=4 (plain malloc memory)
             - Non-RC connection types
+
+          --data_validation_debug without --data_validation=async is rejected.
 
       Troubleshooting:
 
@@ -551,32 +589,43 @@ Special feature detailed explanation in tests:
           occurred during the run, they appear in brackets after the byte count.
           Use --data_validation_debug for a detailed per-thread breakdown.
 
+          chunks   - Chunks every byte of which was verified, and every byte
+          bytes      verified. A chunk with any unverified byte is left out of
+                     chunks, but its bytes that were verified still count.
+
           errors   - Actual data corruption detected. The received data did not match
                      what was expected. Any non-zero value means something went wrong
-                     with the RDMA transfer. The location and byte values of the first
-                     error are reported.
+                     with the RDMA transfer. The kind of defect — corruption,
+                     misplaced data, or a write that never arrived — the location,
+                     and the values involved are reported for the first error, along
+                     with where misplaced data came from.
 
-          races    - The checker found a temporary mismatch because new data arrived
-                     while the previous data was still being verified. This is expected
-                     under normal operation and does not indicate corruption.
+          unverified - Chunks the sender rewrote while they were being checked, and
+          unverified_  the number of bytes in them that therefore have no answer
+          bytes        either way. Those bytes are not counted as validated. This is
+                       expected under normal operation and does not indicate
+                       corruption, but a large share means less of the traffic was
+                       actually checked than the byte count alone would suggest.
+
+          late     - Data that had not arrived when the checker first looked and then
+                     did arrive. The checker waits for it — longer while the chunk
+                     keeps filling in, up to a limit — and a write that never arrives
+                     is reported as an error instead. Not an error in itself.
 
           skips    - Some data chunks completed faster than the checker could verify
                      them, so they were skipped. This is normal under high throughput
                      and does not indicate errors — it simply means the transfer rate
                      exceeded the verification rate.
 
-          retries  - A brief inconsistency was detected at the tail end of a data
-                     chunk, but a quick re-check confirmed the data was correct.
-                     This happens because the network adapter writes data over PCIe
-                     in order, so the tail marker may arrive before the last payload
-                     bytes are fully flushed to host memory. The checker detects this
-                     and retries automatically. Not an error.
+          queue_full - Chunks dropped because every checker thread was busy, and
+          stale_work   chunks whose turn came too late to be useful. Both mean work
+                       was declined under load; neither indicates corruption.
 
-          In summary: only "errors" indicates a real problem. The races, skips, and
-          retries counters are informational and reflect normal behavior at high speed.
+          In summary: only "errors" indicates a real problem. The rest are
+          informational and reflect normal behavior at high speed.
 
           Example output:
-              VALIDATION: PASSED - 12500 chunks, 102400000 bytes [races=3, retries=7, skips=42]
+              VALIDATION: PASSED - 12500 chunks, 102400000 bytes [unverified=3, unverified_bytes=6144, late=7, skips=42, queue_full=0, stale_work=0]
 
 ===============================================================================
 7. Known Issues
