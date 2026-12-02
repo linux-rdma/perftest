@@ -17,6 +17,10 @@
  * which is a correctness issue, not a tuning one.
  */
 
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -260,7 +264,7 @@ __device__ void monitor_scan_tails(
 
 			atomicAdd((unsigned long long*)&stats->monitor_detections, 1);
 
-			uint8_t expected_pattern = validation_cycle_to_pattern(marker_value - 1);
+			uint8_t expected_pattern = rocm_validation_cycle_to_pattern(marker_value - 1);
 			bool pushed = work_queue_push(work_queue, qp_id, (uint16_t)chunk_id,
 			                              expected_pattern, marker_value);
 			if (pushed) {
@@ -549,8 +553,8 @@ __device__ void validator_process_work(
 					fwd_valid = 1;
 				}
 
-				enum validation_mismatch_type mtype =
-					classify_validation_mismatch(
+				enum rocm_validation_mismatch_type mtype =
+					rocm_classify_validation_mismatch(
 						err_off, chunk_size,
 						payload_size, expected,
 						actual_snap, retry_matched, fwd,
@@ -561,9 +565,9 @@ __device__ void validator_process_work(
 				if (marker_after > work.marker_epoch) {
 					atomicAdd((unsigned long long *)&stats->stale_work_skips, 1);
 					atomicAdd((unsigned long long *)&stats->race_overwrites, 1);
-				} else if (mtype == VALIDATION_MISMATCH_STALE) {
+				} else if (mtype == ROCM_VALIDATION_MISMATCH_STALE) {
 					atomicAdd((unsigned long long *)&stats->dma_stale_retries, 1);
-				} else if (mtype == VALIDATION_MISMATCH_RACE) {
+				} else if (mtype == ROCM_VALIDATION_MISMATCH_RACE) {
 					atomicAdd((unsigned long long *)&stats->race_overwrites, 1);
 				} else {
 					error_info->qp_id = work.qp_id;
@@ -714,9 +718,9 @@ extern "C" int rocm_kernel_validation_init(
 	}
 	if (debug_enabled) printf(VALIDATION_LOG_PREFIX " Using GPU device %d\n", device_id);
 
-	if (chunks_per_qp == 0 || chunks_per_qp > VALIDATION_MAX_CHUNKS_PER_QP) {
+	if (chunks_per_qp == 0 || chunks_per_qp > ROCM_VALIDATION_MAX_CHUNKS_PER_QP) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: chunks_per_qp=%u out of range [1, %d]\n",
-			chunks_per_qp, VALIDATION_MAX_CHUNKS_PER_QP);
+			chunks_per_qp, ROCM_VALIDATION_MAX_CHUNKS_PER_QP);
 		return -1;
 	}
 

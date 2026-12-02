@@ -16,10 +16,67 @@
 #define ROCM_KERNELS_H
 
 #include <stdint.h>
+#include "validation_common.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/*
+ * Three-pattern legacy validation helpers owned by the ROCm backend so that
+ * internal sliding-window (v3) and CUDA plugin ABI 2 remain untouched.
+ */
+#define ROCM_VALIDATION_PATTERNS_COUNT     3
+#define ROCM_VALIDATION_PATTERN_0          0x01
+#define ROCM_VALIDATION_PATTERN_1          0x02
+#define ROCM_VALIDATION_PATTERN_2          0x03
+#define ROCM_VALIDATION_MAX_CHUNKS_PER_QP  24
+
+enum rocm_validation_mismatch_type {
+	ROCM_VALIDATION_MISMATCH_NONE  = 0,
+	ROCM_VALIDATION_MISMATCH_REAL  = 1,
+	ROCM_VALIDATION_MISMATCH_RACE  = 2,
+	ROCM_VALIDATION_MISMATCH_STALE = 3
+};
+
+VALIDATION_INLINE uint8_t rocm_validation_cycle_to_pattern(uint64_t cycle)
+{
+	return (uint8_t)(ROCM_VALIDATION_PATTERN_0 +
+			 (cycle % ROCM_VALIDATION_PATTERNS_COUNT));
+}
+
+VALIDATION_INLINE int rocm_validation_is_pattern(uint8_t value)
+{
+	return value >= ROCM_VALIDATION_PATTERN_0 &&
+	       value < ROCM_VALIDATION_PATTERN_0 + ROCM_VALIDATION_PATTERNS_COUNT;
+}
+
+VALIDATION_INLINE enum rocm_validation_mismatch_type
+rocm_classify_validation_mismatch(uint64_t error_offset,
+				  uint64_t chunk_size,
+				  uint64_t payload_size,
+				  uint8_t  expected,
+				  uint8_t  actual,
+				  int      retry_matched,
+				  const uint8_t fwd[4],
+				  int      fwd_valid)
+{
+	uint64_t tail_bytes = payload_size * 2;
+	if (tail_bytes < 256)
+		tail_bytes = 256;
+
+	if (error_offset >= chunk_size - tail_bytes && retry_matched)
+		return ROCM_VALIDATION_MISMATCH_STALE;
+
+	if (fwd_valid &&
+	    actual != expected &&
+	    rocm_validation_is_pattern(actual) &&
+	    actual == fwd[0] && actual == fwd[1] &&
+	    actual == fwd[2] && actual == fwd[3])
+		return ROCM_VALIDATION_MISMATCH_RACE;
+
+	return ROCM_VALIDATION_MISMATCH_REAL;
+}
 
 /*
  * Everything below is owned by the ROCm kernel. It started as a copy of the

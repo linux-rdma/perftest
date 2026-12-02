@@ -694,100 +694,25 @@ static int ensure_kernel_plugin_loaded(void)
 static int cuda_validation_init(struct memory_ctx *ctx,
 				const struct validation_config *cfg)
 {
-	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
-
-	if (ensure_kernel_plugin_loaded() != 0)
-		return -1;
-
-	if (!p_validation_init) {
-		fprintf(stderr, "Validation plugin not properly loaded\n");
-		return -1;
-	}
-
-	int ret = p_validation_init(cfg->buffer_base,
-	                                   cfg->markers_offset,
-	                                   cfg->recv_slots_offset,
-	                                   cfg->payload_size,
-	                                   cfg->ops_per_chunk,
-	                                   cfg->num_qps,
-	                                   cfg->chunks_per_qp,
-	                                   cfg->validation_mode,
-	                                   cuda_ctx->device_id,
-	                                   cfg->debug_enabled);
-	if (ret != 0) {
-		fprintf(stderr, "Failed to initialize validation context via plugin\n");
-		return -1;
-	}
-
-	cuda_ctx->validation_active = 1;
-	return 0;
+	(void)ctx;
+	(void)cfg;
+	(void)ensure_kernel_plugin_loaded;
+	fprintf(stderr, "CUDA sliding-window validation is not yet wired\n");
+	return -1;
 }
 
 static int cuda_validation_start(struct memory_ctx *ctx)
 {
-	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
-
-	if (!cuda_ctx->validation_active || !p_validation_start)
-		return -1;
-
-	int ret = p_validation_start(NULL, 0, 0);
-	if (ret != 0) {
-		fprintf(stderr, "Failed to launch validation kernel via plugin\n");
-		return -1;
-	}
-	return 0;
+	(void)ctx;
+	return -1;
 }
 
 static int cuda_validation_stop(struct memory_ctx *ctx,
                                 struct data_validation_result *result)
 {
-	struct cuda_memory_ctx *cuda_ctx = container_of(ctx, struct cuda_memory_ctx, base);
-
-	if (!cuda_ctx->validation_active || !result)
-		return -1;
-
-	if (!p_validation_stop || !p_validation_get_stats || !p_validation_get_error) {
-		fprintf(stderr, "Validation plugin functions not available\n");
-		return -1;
-	}
-
-	p_validation_stop();
-
-	uint64_t chunks_validated = 0, bytes_validated = 0, errors_found = 0;
-	uint64_t markers_scanned = 0, markers_hit = 0, skipped_steps = 0;
-	uint64_t race_overwrites = 0, dma_stale_retries = 0, queue_full_drops = 0;
-	uint64_t stale_work_skips = 0;
-	p_validation_get_stats(&chunks_validated, &bytes_validated, &errors_found,
-			       &markers_scanned, &markers_hit, &skipped_steps,
-			       &race_overwrites, &dma_stale_retries,
-			       &queue_full_drops, &stale_work_skips);
-
-	result->chunks_validated = chunks_validated;
-	result->bytes_validated = bytes_validated;
-	result->errors_found = errors_found;
-	result->passed = (errors_found == 0) ? 1 : 0;
-
-	result->markers_scanned = markers_scanned;
-	result->markers_hit = markers_hit;
-	result->skipped_steps = skipped_steps;
-	result->queue_full_drops = queue_full_drops;
-	result->stale_work_skips = stale_work_skips;
-	result->race_overwrites = race_overwrites;
-	result->dma_stale_retries = dma_stale_retries;
-
-	if (!result->passed) {
-		uint32_t qp_id = 0, chunk_id = 0;
-		uint64_t byte_offset = 0;
-		uint8_t expected = 0, actual = 0;
-		p_validation_get_error(&qp_id, &chunk_id, &byte_offset, &expected, &actual);
-		result->error_qp_id = qp_id;
-		result->error_chunk_id = chunk_id;
-		result->error_byte_offset = byte_offset;
-		result->error_expected = expected;
-		result->error_actual = actual;
-	}
-
-	return 0;
+	(void)ctx;
+	(void)result;
+	return -1;
 }
 
 static void cuda_validation_destroy(struct memory_ctx *ctx)

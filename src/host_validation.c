@@ -1,1188 +1,1322 @@
+/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
+/*
+ * Host-memory data validation.
+ *
+ * Four things live here, in this order:
+ *
+ *   1. Vector scanning.  One short per-instruction-set primitive, selected
+ *      at run time, with the scan and triage algorithms written once on top
+ *      of it so a vector path cannot disagree with the scalar reference.
+ *   2. Validator placement.  Validator threads busy-read DMA'd memory, so
+ *      two of them on one CPU halve each other's rate; placement is
+ *      topology-aware and coordinated across processes.
+ *   3. The validator engine.  Sharded inline validation of the window
+ *      payload.
+ *   4. The backend entry points.
+ */
+
 #ifdef HAVE_CONFIG_H
 #include <config.h>
 #endif
 
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <sched.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#endif
 
 #include "host_validation.h"
 #include "host_memory.h"
+#include "perftest_parameters.h"
 
-
+/* Cross-platform CPU yield hint for spin-wait loops. */
 #if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#endif
-
-#ifdef HAVE_SSE42
-#include <nmmintrin.h>
-#endif
-
-#ifdef HAVE_NEON
-#include <arm_neon.h>
-#endif
-
-/* Cross-platform CPU yield/pause hint for spin-wait loops */
-#if defined(__x86_64__) || defined(__i386__)
-  #define cpu_relax() _mm_pause()
-#elif defined(__aarch64__)
-  #define cpu_relax() __asm__ __volatile__("yield" ::: "memory")
-#elif defined(__arm__)
+  #define cpu_relax() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
   #define cpu_relax() __asm__ __volatile__("yield" ::: "memory")
 #else
-  /* Fallback: compiler barrier */
   #define cpu_relax() __asm__ __volatile__("" ::: "memory")
 #endif
 
-#define VALIDATOR_SPIN_CHECK_INTERVAL    1024    /* Iterations before rechecking stop flag */
-#define VALIDATION_REPOLL_THRESHOLD_BYTES (64 * 1024)  /* Max chunk_bytes for depth-first re-poll */
+/* ======================================================================
+ * 1. Vector scanning
+ * ======================================================================
+ *
+ * The only question the vector code answers is "how many leading words of
+ * this range are exactly the ramp first, first+mul, first+2*mul, ...".  It
+ * returns as soon as that stops being true, and everything from there is
+ * handed to the scalar routines in validation_common.h.  So the vector code
+ * can make a scan slower but never wrong, which is what lets the same
+ * randomised test cover every instruction set.
+ *
+ * Comparison is by XOR and OR rather than compare-and-movemask: it needs no
+ * per-instruction-set mask trick, costs one operation fewer per word, and
+ * works through plain GNU C vector types, so the same source compiles for
+ * x86 and AArch64 without intrinsics.
+ */
 
-/* 512 bytes ahead ≈ 8 cache lines; covers DRAM latency for DMA-cold data */
-#define VALIDATION_PREFETCH_BYTES  512
+/* Words checked between accumulator tests.  Four vectors deep keeps the
+ * loads ahead of the compares; on a miss only this many words fall back to
+ * scalar. */
+#define DV_SIEVE_UNROLL 4
 
-static struct host_validation_ctx g_host_ctx;
+/* 512 bytes ahead, about eight cache lines: enough to cover DRAM latency
+ * for data the NIC has just written and nothing has read. */
+#define DV_PREFETCH_BYTES 512
 
-#define HDBG(fmt, ...) \
-	do { if (g_host_ctx.debug_enabled) \
-		printf(VALIDATION_LOG_PREFIX " " fmt, ##__VA_ARGS__); \
+/*
+ * A wider-than-baseline kernel needs both an x86 target and a compiler that
+ * can select an instruction set per function; configure checks the latter.
+ */
+#if (defined(__x86_64__) || defined(__i386__)) && defined(HAVE_SIMD_TARGET_ATTR)
+#define DV_HAVE_AVX2_KERNEL 1
+#endif
+
+typedef uint64_t (*dv_sieve_fn)(const uint32_t *p, uint64_t nwords,
+				uint32_t first, uint32_t mul);
+
+struct dv_simd {
+	const char *name;
+	unsigned lanes;
+	dv_sieve_fn sieve;
+};
+
+static uint64_t dv_sieve_scalar(const uint32_t *p, uint64_t nwords,
+				uint32_t first, uint32_t mul)
+{
+	(void)p;
+	(void)nwords;
+	(void)first;
+	(void)mul;
+	return 0;	/* let the scalar reference do all of it */
+}
+
+/*
+ * One instantiation per vector width.  Each is the same fifteen lines; what
+ * differs is the width and the instruction set the compiler may use for it,
+ * which is why they cannot simply be one function.
+ */
+#define DV_DEFINE_SIEVE(NAME, LANES)					\
+typedef uint32_t NAME##_vec __attribute__((vector_size((LANES) * 4)));	\
+									\
+static inline int NAME##_any(NAME##_vec v)				\
+{									\
+	union { NAME##_vec v; uint32_t w[LANES]; } u;			\
+	uint32_t acc = 0;						\
+	unsigned l;							\
+									\
+	u.v = v;							\
+	for (l = 0; l < (LANES); l++)					\
+		acc |= u.w[l];						\
+	return acc != 0;						\
+}									\
+									\
+static uint64_t NAME(const uint32_t *p, uint64_t nwords,		\
+		     uint32_t first, uint32_t mul)			\
+{									\
+	const uint64_t block = (uint64_t)DV_SIEVE_UNROLL * (LANES);	\
+	union { NAME##_vec v; uint32_t w[LANES]; } ramp, lane, blk;	\
+	NAME##_vec w[DV_SIEVE_UNROLL];					\
+	uint64_t i = 0;							\
+	unsigned l, k;							\
+									\
+	if (nwords < block)						\
+		return 0;						\
+									\
+	for (l = 0; l < (LANES); l++) {					\
+		ramp.w[l] = first + mul * l;				\
+		lane.w[l] = mul * (LANES);				\
+		blk.w[l] = mul * (uint32_t)block;			\
+	}								\
+	w[0] = ramp.v;							\
+	for (k = 1; k < DV_SIEVE_UNROLL; k++)				\
+		w[k] = w[k - 1] + lane.v;				\
+									\
+	for (; i + block <= nwords; i += block) {			\
+		NAME##_vec got, acc;					\
+									\
+		__builtin_prefetch((const char *)(p + i) +		\
+				   DV_PREFETCH_BYTES, 0, 0);		\
+									\
+		memcpy(&got, p + i, sizeof(got));			\
+		acc = got ^ w[0];					\
+		for (k = 1; k < DV_SIEVE_UNROLL; k++) {			\
+			memcpy(&got, p + i + k * (LANES), sizeof(got));	\
+			acc |= got ^ w[k];				\
+		}							\
+		if (NAME##_any(acc))					\
+			break;						\
+		for (k = 0; k < DV_SIEVE_UNROLL; k++)			\
+			w[k] += blk.v;					\
+	}								\
+									\
+	return i;							\
+}
+
+/*
+ * Four lanes is SSE2 on x86-64 and NEON on AArch64, both of which are part
+ * of the base architecture, so this one needs no opt-in.  On a target with
+ * no vector unit at all the compiler lowers it to scalar code, which is
+ * correct but pointless, so it is only ever selected below when there is
+ * something to select it for.
+ */
+DV_DEFINE_SIEVE(dv_sieve_v4, 4)
+
+#ifdef DV_HAVE_AVX2_KERNEL
+/*
+ * Eight lanes needs AVX2, which is not baseline anywhere, so this
+ * translation unit asks for it around this one function and the dispatcher
+ * below only calls it after asking the CPU.
+ *
+ * There is deliberately no sixteen-lane path: AVX-512 would need its own
+ * frequency-licence trade-off on the shared hosts this runs on, and the
+ * scan is already limited by how fast the NIC's writes reach memory rather
+ * than by how many words a cycle can compare.
+ */
+#pragma GCC push_options
+#pragma GCC target("avx2")
+DV_DEFINE_SIEVE(dv_sieve_v8, 8)
+#pragma GCC pop_options
+#endif
+
+#undef DV_DEFINE_SIEVE
+
+static const struct dv_simd dv_simd_scalar = { "scalar", 1, dv_sieve_scalar };
+static const struct dv_simd dv_simd_v4     = { "128-bit", 4, dv_sieve_v4 };
+#ifdef DV_HAVE_AVX2_KERNEL
+static const struct dv_simd dv_simd_v8     = { "avx2", 8, dv_sieve_v8 };
+#endif
+
+/*
+ * Chosen once, before any validator starts, and never changed afterwards.
+ * It starts out scalar rather than unset so that the scan paths can read it
+ * without a NULL check on every chunk.
+ */
+static const struct dv_simd *dv_simd = &dv_simd_scalar;
+
+static const struct dv_simd *dv_simd_detect(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_cpu_init();
+#ifdef DV_HAVE_AVX2_KERNEL
+	if (__builtin_cpu_supports("avx2"))
+		return &dv_simd_v8;
+#endif
+	if (__builtin_cpu_supports("sse2"))
+		return &dv_simd_v4;
+	return &dv_simd_scalar;
+#elif defined(__aarch64__)
+	/* Advanced SIMD is architectural on AArch64. */
+	return &dv_simd_v4;
+#elif defined(__ARM_NEON)
+	return &dv_simd_v4;
+#else
+	/* Nothing to vectorise with: the scalar reference is still correct,
+	 * so validation stays available rather than being refused. */
+	return &dv_simd_scalar;
+#endif
+}
+
+static void dv_simd_init(void)
+{
+	static int detected;
+
+	if (!detected) {
+		dv_simd = dv_simd_detect();
+		detected = 1;
+	}
+}
+
+const char *host_validation_simd_name(void)
+{
+	dv_simd_init();
+	return dv_simd->name;
+}
+
+/* Index of the first word that is not what it should be, or -1. */
+static inline int64_t dv_scan(const uint32_t *p, uint64_t nwords,
+			      uint32_t first, uint32_t mul)
+{
+	uint64_t clean = dv_simd->sieve(p, nwords, first, mul);
+	int64_t rest = validation_scan_words(p + clean, nwords - clean,
+					     first + mul * (uint32_t)clean, mul);
+
+	return rest < 0 ? -1 : (int64_t)clean + rest;
+}
+
+/*
+ * Classify a range and accumulate into `t`.
+ *
+ * The sieve skips words that are exactly right, which contribute nothing to
+ * the tally, and the scalar classifier handles the rest.  The run handed to
+ * it widens whenever the sieve stops straight away, so a chunk the sender
+ * has rewritten from end to end costs a handful of sieve set-ups rather
+ * than one per vector.
+ */
+static void dv_triage(const struct validation_geometry *g,
+		      struct validation_lap_deltas d,
+		      const uint32_t *p, uint64_t nwords,
+		      uint32_t first, uint64_t index_bias,
+		      struct validation_triage *t)
+{
+	uint64_t run = dv_simd->lanes * DV_SIEVE_UNROLL;
+	uint64_t i = 0;
+
+	while (i < nwords) {
+		uint64_t clean = dv_simd->sieve(p + i, nwords - i,
+						first + g->mul * (uint32_t)i,
+						g->mul);
+		uint64_t take;
+
+		i += clean;
+		if (i >= nwords)
+			break;
+
+		run = clean ? (uint64_t)dv_simd->lanes * DV_SIEVE_UNROLL
+			    : run * 2;
+		take = (run < nwords - i) ? run : nwords - i;
+
+		validation_triage_words(g, d, p + i, take,
+					first + g->mul * (uint32_t)i,
+					index_bias + i, t);
+		i += take;
+	}
+
+	/*
+	 * The misplacement test wants the words either side of the first bad
+	 * one.  They are read back here rather than during the scan: by this
+	 * point the chunk is already failing, and it is the word being
+	 * reported, not its neighbours, that has to have been seen once.
+	 */
+	if (t->bad.index != UINT64_MAX && !t->has_bad_next &&
+	    !t->has_bad_prev && t->bad.index >= index_bias) {
+		uint64_t at = t->bad.index - index_bias;
+
+		if (at + 1 < nwords) {
+			t->bad_next_actual = p[at + 1];
+			t->has_bad_next = 1;
+		}
+		if (at > 0) {
+			t->bad_prev_actual = p[at - 1];
+			t->has_bad_prev = 1;
+		}
+	}
+}
+
+/* ======================================================================
+ * 2. Validator placement (unpinned baseline; topology/flock added next)
+ * ====================================================================== */
+
+struct dv_affinity {
+	int num;
+};
+
+static struct dv_affinity *dv_affinity_plan(int num_validators, int numa_node,
+					    int debug)
+{
+	struct dv_affinity *aff;
+
+	(void)numa_node;
+	(void)debug;
+	if (num_validators <= 0)
+		return NULL;
+	aff = calloc(1, sizeof(*aff));
+	if (aff)
+		aff->num = num_validators;
+	return aff;
+}
+
+static void dv_affinity_apply(struct dv_affinity *aff, int id)
+{
+	(void)aff;
+	(void)id;
+}
+
+static void dv_affinity_destroy(struct dv_affinity *aff)
+{
+	free(aff);
+}
+
+static int dv_affinity_degraded(const struct dv_affinity *aff)
+{
+	(void)aff;
+	return 0;
+}
+
+static void dv_affinity_summary(const struct dv_affinity *aff, char *buf,
+				size_t len)
+{
+	(void)aff;
+	if (buf && len)
+		buf[0] = '\0';
+}
+
+static void dv_affinity_print_map(const struct dv_affinity *aff)
+{
+	int i;
+
+	if (!aff)
+		return;
+	for (i = 0; i < aff->num; i++)
+		printf("  Validator[%d]: unpinned\n", i);
+}
+
+/* ======================================================================
+ * 3. The validator engine
+ * ====================================================================== */
+
+/*
+ * How many validators a run gets.  The per-QP figures below are a proxy for
+ * the work, not a measurement of it: a QP's chunks complete in order, so one
+ * thread per QP would serialise behind the slowest chunk, and the second
+ * (third, under READ) gives the ring somewhere to put the next marker while
+ * the first is still being scanned.  Past a handful of QPs the proxy stops
+ * tracking anything -- the link, not the QP count, bounds the arrival rate --
+ * so the per-mode ceilings cut it off there.  32 stays as the ceiling on the
+ * thread array itself, which no mode can now reach.
+ */
+#define HOST_VALIDATION_MAX_VALIDATORS       32
+#define HOST_VALIDATION_MAX_VALIDATORS_WRITE 8
+#define HOST_VALIDATION_MAX_VALIDATORS_READ  12
+#define HOST_VALIDATION_DEFAULT_VALIDATORS   4
+
+/* Iterations of an idle scan before the stop flag is rechecked. */
+#define DV_SPIN_CHECK_INTERVAL 1024
+
+/* Chunks this small are drained depth-first: a marker that has moved again
+ * by the time we finish is cheaper to re-read than to come back to. */
+#define DV_REPOLL_THRESHOLD_BYTES (64 * 1024)
+
+/*
+ * Idle back-off.  A marker fires once per chunk, every couple of hundred
+ * microseconds even on a saturated link, while a poll costs nanoseconds; a
+ * validator that spins flat out therefore spends almost all of its time
+ * stealing cycles from whichever validator does have a chunk to scan.  Spin
+ * for a fraction of the observed inter-chunk gap, then poll on a timer.
+ * Chunks arriving faster than the fast-gap threshold keep pure spinning,
+ * where wake-up latency would eat into the ring's slack.
+ */
+#define DV_IDLE_FAST_GAP_NS    200000ULL
+#define DV_IDLE_MAX_SPIN_NS     50000ULL
+#define DV_IDLE_MAX_SLEEP_NS    20000ULL
+#define DV_IDLE_FIRST_SPIN_NS 1000000ULL
+#define DV_IDLE_FIRST_SLEEP_NS  10000ULL
+
+/* One chunk a validator owns, resolved once at init. */
+struct dv_marker {
+	volatile uint64_t *marker_ptr;
+	/* The chunk the sender fills just before this one.  How far it has
+	 * got is the only evidence that the sender has come back round to
+	 * this chunk; see validation_pred_reached(). */
+	volatile uint64_t *pred_marker_ptr;
+	uint64_t last_seen;
+	uint8_t *chunk_data;
+	uint32_t qp_id;
+	uint32_t chunk_id;
+	uint32_t first_slot;	/* chunk_id * ops_per_chunk */
+};
+
+static inline uint64_t dv_marker_load(const volatile uint64_t *marker)
+{
+	/*
+	 * The real writer is the NIC; the test harness uses an atomic CPU
+	 * store.  An acquire load is correct for both and gives race tools the
+	 * same synchronization edge the hardware contract supplies.
+	 */
+	return __atomic_load_n((const uint64_t *)marker, __ATOMIC_ACQUIRE);
+}
+
+struct dv_validator_stats {
+	uint64_t work_items_processed;
+	uint64_t chunks_validated;
+	uint64_t bytes_validated;
+	uint64_t markers_scanned;
+	uint64_t markers_hit;
+	uint64_t scan_cycles;
+	uint64_t skipped_steps;
+	uint64_t unverified_chunks;
+	uint64_t unverified_bytes;
+	uint64_t late_writes;
+};
+
+/*
+ * Per-validator context, 128-byte aligned so adjacent validators cannot
+ * false-share.  Each validator exclusively owns markers taken from across
+ * all QPs, polls them itself, and validates inline with no queue handoff.
+ */
+struct dv_validator {
+	int id;
+	struct host_validation_ctx *parent;
+	pthread_t thread;
+	int thread_live;
+	atomic_int running;
+	struct dv_validator_stats stats;
+
+	struct dv_marker *own_markers;
+	uint32_t own_marker_count;
+} __attribute__((aligned(128)));
+
+struct host_validation_ctx {
+	void *buffer_base;
+	struct validation_geometry geom;
+	int validation_mode;
+	int debug_enabled;
+	int numa_node;
+	struct dv_affinity *affinity;
+
+	volatile uint64_t *tail_markers;
+	uint8_t *recv_slots;
+	uint32_t total_markers;
+
+	atomic_int stop_flag;
+	atomic_int validators_running;
+
+	int num_validators;
+	struct dv_validator *validators;
+
+	atomic_uint_fast64_t errors_found;
+	atomic_int has_error;
+	struct validation_error_info error;
+};
+
+#define HDBG(ctx, fmt, ...)						\
+	do {								\
+		if ((ctx)->debug_enabled)				\
+			printf(VALIDATION_LOG_PREFIX " " fmt,		\
+			       ##__VA_ARGS__);				\
 	} while (0)
 
-#define NUMA_MAX_CPUS  1024  /* Max logical CPUs for NUMA pinning */
-
-/* Forward declaration — defined after SIMD validation functions */
-static int get_numa_node_cpus(int numa_node, int *cpu_list, int max_cpus);
-
-/* --- Helper functions --- */
-
-/* Convert 1-based marker epoch to expected data pattern. */
-static inline int marker_to_expected_pattern(uint64_t marker_val, uint8_t *expected_out)
+static struct host_validation_ctx *dv_ctx_of(struct memory_ctx *ctx)
 {
-	if (marker_val == 0 || expected_out == NULL)
-		return -1;
+	struct host_memory_ctx *host_ctx =
+		container_of(ctx, struct host_memory_ctx, base);
 
-	*expected_out = validation_cycle_to_pattern(marker_val - 1);
-	return 0;
+	return host_ctx->validation_ctx;
 }
 
-/* NUMA-aware validator count: cap at 50% of local-node (or system) cores. */
-static int get_num_validators(uint32_t num_qps, uint32_t chunks_per_qp,
-			      int validation_mode, int numa_node)
+/*
+ * Monotonic nanoseconds.  Only called off the scan hot path: once per scan
+ * cycle that found a chunk, and once per DV_SPIN_CHECK_INTERVAL empty scans.
+ */
+static inline uint64_t dv_now_ns(void)
 {
-	uint32_t total_markers = num_qps * chunks_per_qp;
+	struct timespec ts;
 
-	int per_qp = (validation_mode == VALIDATION_MODE_READ) ? 3 : 2;
-	int num_validators = (int)num_qps * per_qp;
-
-	if (num_validators < HOST_VALIDATION_DEFAULT_VALIDATORS)
-		num_validators = HOST_VALIDATION_DEFAULT_VALIDATORS;
-
-	/* Cap at 50% of available cores (NUMA-local when possible) */
-	{
-		int available_cores = 0;
-
-		if (numa_node >= 0) {
-			int cpu_list[NUMA_MAX_CPUS];
-
-			available_cores = get_numa_node_cpus(numa_node,
-							     cpu_list,
-							     NUMA_MAX_CPUS);
-		}
-
-		if (available_cores <= 0) {
-			long nproc = sysconf(_SC_NPROCESSORS_ONLN);
-
-			if (nproc > 0)
-				available_cores = (int)nproc;
-		}
-		if (available_cores > 0) {
-			int half_cores = available_cores / 2;
-
-			if (num_validators > half_cores)
-				num_validators = half_cores;
-		}
-	}
-
-	if (num_validators > HOST_VALIDATION_MAX_VALIDATORS)
-		num_validators = HOST_VALIDATION_MAX_VALIDATORS;
-	if ((uint32_t)num_validators > total_markers)
-		num_validators = (int)total_markers;
-	if (num_validators < 1)
-		num_validators = 1;
-
-	return num_validators;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/* --- SIMD validation functions --- */
-
-#ifdef HAVE_AVX512
-/* AVX-512: 4× unrolled, 256 bytes/iter. Returns mismatch offset or -1. */
-static int64_t validate_avx512(const uint8_t *data, uint8_t pattern,
-			       uint64_t size, uint8_t *actual_byte)
+static inline void dv_idle_backoff(uint64_t gap_ns, uint64_t last_hit_ns)
 {
-	const __m512i pat = _mm512_set1_epi8((char)pattern);
-	uint64_t i = 0;
+	uint64_t spin_ns, sleep_ns, idle_ns;
+	struct timespec ts;
 
-	for (; i + 256 <= size; i += 256) {
-		__builtin_prefetch(data + i + VALIDATION_PREFETCH_BYTES, 0, 0);
-
-		__m512i v0 = _mm512_loadu_si512((const __m512i *)(data + i));
-		__m512i v1 = _mm512_loadu_si512((const __m512i *)(data + i + 64));
-		__m512i v2 = _mm512_loadu_si512((const __m512i *)(data + i + 128));
-		__m512i v3 = _mm512_loadu_si512((const __m512i *)(data + i + 192));
-
-		__mmask64 m0 = _mm512_cmpeq_epi8_mask(v0, pat);
-		__mmask64 m1 = _mm512_cmpeq_epi8_mask(v1, pat);
-		__mmask64 m2 = _mm512_cmpeq_epi8_mask(v2, pat);
-		__mmask64 m3 = _mm512_cmpeq_epi8_mask(v3, pat);
-
-		if ((m0 & m1 & m2 & m3) != 0xFFFFFFFFFFFFFFFFULL) {
-			if (m0 != 0xFFFFFFFFFFFFFFFFULL) {
-				int pos = __builtin_ctzll(~m0);
-				if (actual_byte)
-					*actual_byte = data[i + pos];
-				return (int64_t)(i + pos);
-			}
-			if (m1 != 0xFFFFFFFFFFFFFFFFULL) {
-				int pos = __builtin_ctzll(~m1);
-				if (actual_byte)
-					*actual_byte = data[i + 64 + pos];
-				return (int64_t)(i + 64 + pos);
-			}
-			if (m2 != 0xFFFFFFFFFFFFFFFFULL) {
-				int pos = __builtin_ctzll(~m2);
-				if (actual_byte)
-					*actual_byte = data[i + 128 + pos];
-				return (int64_t)(i + 128 + pos);
-			}
-			{
-				int pos = __builtin_ctzll(~m3);
-				if (actual_byte)
-					*actual_byte = data[i + 192 + pos];
-				return (int64_t)(i + 192 + pos);
-			}
-		}
+	if (gap_ns && gap_ns < DV_IDLE_FAST_GAP_NS) {
+		cpu_relax();
+		return;
 	}
 
-	for (; i + 64 <= size; i += 64) {
-		__m512i data_vec = _mm512_loadu_si512((const __m512i *)(data + i));
-		__mmask64 mask = _mm512_cmpeq_epi8_mask(data_vec, pat);
-
-		if (mask != 0xFFFFFFFFFFFFFFFFULL) {
-			int pos = __builtin_ctzll(~mask);
-			if (actual_byte)
-				*actual_byte = data[i + pos];
-			return (int64_t)(i + pos);
-		}
+	if (!gap_ns) {
+		spin_ns = DV_IDLE_FIRST_SPIN_NS;
+		sleep_ns = DV_IDLE_FIRST_SLEEP_NS;
+	} else {
+		spin_ns = gap_ns / 8;
+		if (spin_ns > DV_IDLE_MAX_SPIN_NS)
+			spin_ns = DV_IDLE_MAX_SPIN_NS;
+		sleep_ns = gap_ns / 16;
+		if (sleep_ns > DV_IDLE_MAX_SLEEP_NS)
+			sleep_ns = DV_IDLE_MAX_SLEEP_NS;
 	}
 
-	for (; i < size; i++) {
-		if (data[i] != pattern) {
-			if (actual_byte)
-				*actual_byte = data[i];
-			return (int64_t)i;
-		}
+	idle_ns = dv_now_ns() - last_hit_ns;
+	if (idle_ns < spin_ns || sleep_ns == 0) {
+		cpu_relax();
+		return;
 	}
 
-	return -1;
-}
-#endif /* HAVE_AVX512 */
-
-#ifdef HAVE_AVX2
-/* AVX2: 4× unrolled, 128 bytes/iter. Returns mismatch offset or -1. */
-static int64_t validate_avx2(const uint8_t *data, uint8_t pattern,
-			     uint64_t size, uint8_t *actual_byte)
-{
-	const __m256i pat = _mm256_set1_epi8((char)pattern);
-	uint64_t i = 0;
-
-	for (; i + 128 <= size; i += 128) {
-		__builtin_prefetch(data + i + VALIDATION_PREFETCH_BYTES, 0, 0);
-
-		__m256i v0 = _mm256_loadu_si256((const __m256i *)(data + i));
-		__m256i v1 = _mm256_loadu_si256((const __m256i *)(data + i + 32));
-		__m256i v2 = _mm256_loadu_si256((const __m256i *)(data + i + 64));
-		__m256i v3 = _mm256_loadu_si256((const __m256i *)(data + i + 96));
-
-		int m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, pat));
-		int m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, pat));
-		int m2 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, pat));
-		int m3 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, pat));
-
-		if ((m0 & m1 & m2 & m3) != (int)0xFFFFFFFF) {
-			if (m0 != (int)0xFFFFFFFF) {
-				int pos = __builtin_ctz(~m0);
-				if (actual_byte)
-					*actual_byte = data[i + pos];
-				return (int64_t)(i + pos);
-			}
-			if (m1 != (int)0xFFFFFFFF) {
-				int pos = __builtin_ctz(~m1);
-				if (actual_byte)
-					*actual_byte = data[i + 32 + pos];
-				return (int64_t)(i + 32 + pos);
-			}
-			if (m2 != (int)0xFFFFFFFF) {
-				int pos = __builtin_ctz(~m2);
-				if (actual_byte)
-					*actual_byte = data[i + 64 + pos];
-				return (int64_t)(i + 64 + pos);
-			}
-			{
-				int pos = __builtin_ctz(~m3);
-				if (actual_byte)
-					*actual_byte = data[i + 96 + pos];
-				return (int64_t)(i + 96 + pos);
-			}
-		}
-	}
-
-	for (; i + 32 <= size; i += 32) {
-		__m256i data_vec = _mm256_loadu_si256((const __m256i *)(data + i));
-		int mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(data_vec, pat));
-
-		if (mask != (int)0xFFFFFFFF) {
-			int pos = __builtin_ctz(~mask);
-			if (actual_byte)
-				*actual_byte = data[i + pos];
-			return (int64_t)(i + pos);
-		}
-	}
-
-	for (; i < size; i++) {
-		if (data[i] != pattern) {
-			if (actual_byte)
-				*actual_byte = data[i];
-			return (int64_t)i;
-		}
-	}
-
-	return -1;
-}
-#endif /* HAVE_AVX2 */
-
-#ifdef HAVE_SSE42
-/* SSE4.2: 4× unrolled, 64 bytes/iter. Returns mismatch offset or -1. */
-static int64_t validate_sse42(const uint8_t *data, uint8_t pattern,
-			      uint64_t size, uint8_t *actual_byte)
-{
-	const __m128i pat = _mm_set1_epi8((char)pattern);
-	uint64_t i = 0;
-
-	for (; i + 64 <= size; i += 64) {
-		__builtin_prefetch(data + i + VALIDATION_PREFETCH_BYTES, 0, 0);
-
-		__m128i v0 = _mm_loadu_si128((const __m128i *)(data + i));
-		__m128i v1 = _mm_loadu_si128((const __m128i *)(data + i + 16));
-		__m128i v2 = _mm_loadu_si128((const __m128i *)(data + i + 32));
-		__m128i v3 = _mm_loadu_si128((const __m128i *)(data + i + 48));
-
-		int m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(v0, pat));
-		int m1 = _mm_movemask_epi8(_mm_cmpeq_epi8(v1, pat));
-		int m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(v2, pat));
-		int m3 = _mm_movemask_epi8(_mm_cmpeq_epi8(v3, pat));
-
-		if ((m0 & m1 & m2 & m3) != 0xFFFF) {
-			if (m0 != 0xFFFF) {
-				int pos = __builtin_ctz(~m0 & 0xFFFF);
-				if (actual_byte)
-					*actual_byte = data[i + pos];
-				return (int64_t)(i + pos);
-			}
-			if (m1 != 0xFFFF) {
-				int pos = __builtin_ctz(~m1 & 0xFFFF);
-				if (actual_byte)
-					*actual_byte = data[i + 16 + pos];
-				return (int64_t)(i + 16 + pos);
-			}
-			if (m2 != 0xFFFF) {
-				int pos = __builtin_ctz(~m2 & 0xFFFF);
-				if (actual_byte)
-					*actual_byte = data[i + 32 + pos];
-				return (int64_t)(i + 32 + pos);
-			}
-			{
-				int pos = __builtin_ctz(~m3 & 0xFFFF);
-				if (actual_byte)
-					*actual_byte = data[i + 48 + pos];
-				return (int64_t)(i + 48 + pos);
-			}
-		}
-	}
-
-	for (; i + 16 <= size; i += 16) {
-		__m128i data_vec = _mm_loadu_si128((const __m128i *)(data + i));
-		int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(data_vec, pat));
-
-		if (mask != 0xFFFF) {
-			int pos = __builtin_ctz(~mask & 0xFFFF);
-			if (actual_byte)
-				*actual_byte = data[i + pos];
-			return (int64_t)(i + pos);
-		}
-	}
-
-	for (; i < size; i++) {
-		if (data[i] != pattern) {
-			if (actual_byte)
-				*actual_byte = data[i];
-			return (int64_t)i;
-		}
-	}
-
-	return -1;
-}
-#endif /* HAVE_SSE42 */
-
-#ifdef HAVE_NEON
-/* NEON: 4× unrolled, 64 bytes/iter. Returns mismatch offset or -1. */
-static int64_t validate_neon(const uint8_t *data, uint8_t pattern,
-			     uint64_t size, uint8_t *actual_byte)
-{
-	const uint8x16_t pat = vdupq_n_u8(pattern);
-	uint64_t i = 0;
-
-	for (; i + 64 <= size; i += 64) {
-		__builtin_prefetch(data + i + VALIDATION_PREFETCH_BYTES, 0, 0);
-
-		uint8x16_t v0 = vld1q_u8(data + i);
-		uint8x16_t v1 = vld1q_u8(data + i + 16);
-		uint8x16_t v2 = vld1q_u8(data + i + 32);
-		uint8x16_t v3 = vld1q_u8(data + i + 48);
-
-		uint8x16_t c0 = vceqq_u8(v0, pat);
-		uint8x16_t c1 = vceqq_u8(v1, pat);
-		uint8x16_t c2 = vceqq_u8(v2, pat);
-		uint8x16_t c3 = vceqq_u8(v3, pat);
-
-		uint8x16_t all = vandq_u8(vandq_u8(c0, c1),
-					  vandq_u8(c2, c3));
-		uint64x2_t all64 = vreinterpretq_u64_u8(all);
-
-		if (vgetq_lane_u64(all64, 0) != 0xFFFFFFFFFFFFFFFFULL ||
-		    vgetq_lane_u64(all64, 1) != 0xFFFFFFFFFFFFFFFFULL) {
-			for (int j = 0; j < 64; j++) {
-				if (data[i + j] != pattern) {
-					if (actual_byte)
-						*actual_byte = data[i + j];
-					return (int64_t)(i + j);
-				}
-			}
-		}
-	}
-
-	for (; i + 16 <= size; i += 16) {
-		uint8x16_t data_vec = vld1q_u8(data + i);
-		uint8x16_t cmp = vceqq_u8(data_vec, pat);
-		uint64x2_t cmp64 = vreinterpretq_u64_u8(cmp);
-
-		if (vgetq_lane_u64(cmp64, 0) != 0xFFFFFFFFFFFFFFFFULL ||
-		    vgetq_lane_u64(cmp64, 1) != 0xFFFFFFFFFFFFFFFFULL) {
-			for (int j = 0; j < 16; j++) {
-				if (data[i + j] != pattern) {
-					if (actual_byte)
-						*actual_byte = data[i + j];
-					return (int64_t)(i + j);
-				}
-			}
-		}
-	}
-
-	for (; i < size; i++) {
-		if (data[i] != pattern) {
-			if (actual_byte)
-				*actual_byte = data[i];
-			return (int64_t)i;
-		}
-	}
-
-	return -1;
-}
-#endif /* HAVE_NEON */
-
-/* Compile-time SIMD dispatch — direct call, no function pointer overhead.
- * At least one SIMD ISA is required; builds without SIMD reject
- * --data_validation for host memory at parameter parsing time. */
-#ifdef HAVE_AVX512
-  #define VALIDATE_CHUNK_FN validate_avx512
-#elif defined(HAVE_AVX2)
-  #define VALIDATE_CHUNK_FN validate_avx2
-#elif defined(HAVE_SSE42)
-  #define VALIDATE_CHUNK_FN validate_sse42
-#elif defined(HAVE_NEON)
-  #define VALIDATE_CHUNK_FN validate_neon
-#else
-  #define VALIDATE_CHUNK_FN(...) ((int64_t)(-1))
-#endif
-
-/* Read IB device NUMA node from sysfs. Returns node ID or -1. */
-static int get_ib_device_numa_node(const char *ib_devname)
-{
-#ifdef __linux__
-	char path[256];
-	FILE *f;
-	int numa_node = -1;
-
-	if (!ib_devname || !ib_devname[0])
-		return -1;
-
-	snprintf(path, sizeof(path),
-		 "/sys/class/infiniband/%s/device/numa_node", ib_devname);
-
-	f = fopen(path, "r");
-	if (!f)
-		return -1;
-
-	if (fscanf(f, "%d", &numa_node) != 1)
-		numa_node = -1;
-	fclose(f);
-
-	return (numa_node >= 0) ? numa_node : -1;
-#else
-	(void)ib_devname;
-	return -1;
-#endif
+	ts.tv_sec = 0;
+	ts.tv_nsec = (long)sleep_ns;
+	nanosleep(&ts, NULL);
 }
 
-int host_validation_get_numa_node(const char *ib_devname)
+/*
+ * The count policy, with every input passed in rather than measured.
+ * `available_cores` is the CPUs of the NIC's NUMA node, or of the host when
+ * that is unknown; <= 0 means do not apply the core limit at all.
+ */
+static int dv_count_validators(uint32_t num_qps, uint32_t total_markers,
+			       int validation_mode, int available_cores)
 {
-	return get_ib_device_numa_node(ib_devname);
+	int is_read = validation_mode == VALIDATION_MODE_READ;
+	int mode_max = is_read ? HOST_VALIDATION_MAX_VALIDATORS_READ
+			       : HOST_VALIDATION_MAX_VALIDATORS_WRITE;
+	int num = (int)num_qps * (is_read ? 3 : 2);
+	int marker_need = (int)((total_markers + 1u) / 2u);
+
+	if (num < HOST_VALIDATION_DEFAULT_VALIDATORS)
+		num = HOST_VALIDATION_DEFAULT_VALIDATORS;
+	/* Adaptive rings can contain far more markers than the old static
+	 * geometry.  Keep each validator's hot polling set near two markers
+	 * until the per-mode CPU ceiling is reached. */
+	if (num < marker_need)
+		num = marker_need;
+
+	/* A helper thread may not take more than half the node it shares
+	 * with the data path.  Applied before the ceilings, so a small node
+	 * can still take the count under the usual minimum. */
+	if (available_cores > 0 && num > available_cores / 2)
+		num = available_cores / 2;
+
+	if (num > mode_max)
+		num = mode_max;
+
+	if (num > HOST_VALIDATION_MAX_VALIDATORS)
+		num = HOST_VALIDATION_MAX_VALIDATORS;
+	if ((uint32_t)num > total_markers)
+		num = (int)total_markers;
+	if (num < 1)
+		num = 1;
+
+	return num;
 }
 
-/* Parse /sys/.../cpulist for a NUMA node. Returns CPU count, 0 on failure. */
-static int get_numa_node_cpus(int numa_node, int *cpu_list, int max_cpus)
+/* The affinity planner applies the allowed/exclusive physical-core limit. */
+static int dv_num_validators(const struct validation_geometry *g,
+			     int validation_mode, int numa_node)
 {
-#ifdef __linux__
-	char path[256];
-	char buf[4096];
-	FILE *f;
-	int count = 0;
-
-	if (numa_node < 0 || !cpu_list || max_cpus <= 0)
-		return 0;
-
-	snprintf(path, sizeof(path),
-		 "/sys/devices/system/node/node%d/cpulist", numa_node);
-
-	f = fopen(path, "r");
-	if (!f)
-		return 0;
-
-	if (!fgets(buf, sizeof(buf), f)) {
-		fclose(f);
-		return 0;
-	}
-	fclose(f);
-
-	const char *p = buf;
-
-	while (*p && count < max_cpus) {
-		char *end;
-		long start, stop;
-
-		while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n')
-			p++;
-		if (!*p)
-			break;
-
-		start = strtol(p, &end, 10);
-		if (end == p)
-			break;
-		p = end;
-
-		if (*p == '-') {
-			p++;
-			stop = strtol(p, &end, 10);
-			if (end == p)
-				break;
-			p = end;
-		} else {
-			stop = start;
-		}
-
-		for (long cpu = start; cpu <= stop && count < max_cpus; cpu++)
-			cpu_list[count++] = (int)cpu;
-	}
-
-	return count;
-#else
 	(void)numa_node;
-	(void)cpu_list;
-	(void)max_cpus;
+
+	return dv_count_validators(g->num_qps,
+				   g->num_qps * g->chunks_per_qp,
+				   validation_mode, 0);
+}
+
+/* --- the window payload ------------------------------------------------- */
+
+/*
+ * A chunk holds ops_per_chunk messages, slot_stride bytes apart.  When the
+ * geometry is dense every message is exactly one source window wide, so the
+ * whole chunk is one unbroken run of the ramp and a single scan covers it.
+ * Otherwise the messages are walked one at a time: the expected first word
+ * advances by the window step per message, and 1-3 trailing bytes are
+ * compared under a mask when the size is not a multiple of four.
+ */
+static inline uint32_t dv_chunk_first_word(const struct validation_geometry *g,
+					   const struct dv_marker *e,
+					   uint32_t lap)
+{
+	return validation_word_at(g, lap, e->qp_id, e->first_slot, 0);
+}
+
+/* Fast path: 1 if anything in the chunk is not the word it should be. */
+static int dv_scan_chunk(const struct validation_geometry *g,
+			 const struct dv_marker *e, uint32_t lap)
+{
+	const uint8_t *data = e->chunk_data;
+	uint32_t first = dv_chunk_first_word(g, e, lap);
+	uint32_t step = g->src_slot_step * g->mul;
+	uint32_t m;
+
+	if (g->dense)
+		return dv_scan((const uint32_t *)data, g->chunk_bytes / 4,
+			       first, g->mul) >= 0;
+
+	for (m = 0; m < g->ops_per_chunk; m++, first += step) {
+		const uint8_t *msg = data + (uint64_t)m * g->slot_stride;
+
+		if (g->msg_words &&
+		    dv_scan((const uint32_t *)msg, g->msg_words, first,
+			    g->mul) >= 0)
+			return 1;
+
+		if (g->msg_tail) {
+			uint32_t want = first + g->mul * g->msg_words;
+			uint32_t got = validation_tail_load(msg +
+						g->msg_words * 4);
+			uint32_t mask = validation_tail_mask(g->msg_tail);
+
+			if ((got & mask) != (want & mask))
+				return 1;
+		}
+	}
+
 	return 0;
-#endif
 }
 
-/* Pick a NUMA-local CPU for a validator (even cores first, then HT siblings).
- * Returns 0 on success, -1 on error, -2 if pinning should be skipped. */
-static int choose_validator_cpu(int validator_id, int numa_node, int *cpu_out)
+/*
+ * Slow path: classify a range of chunk-relative word indices.  Padding words
+ * between messages are never written and never examined, so an index always
+ * falls inside a message or on its masked tail.
+ */
+static void dv_triage_range(const struct validation_geometry *g,
+			    const struct dv_marker *e, uint32_t lap,
+			    uint64_t wfirst, uint64_t wlast,
+			    struct validation_triage *t)
 {
-	int cpu_list[NUMA_MAX_CPUS];
-	int num_cpus = 0;
+	struct validation_lap_deltas d = validation_lap_deltas_for(g, lap);
+	const uint8_t *data = e->chunk_data;
+	uint64_t spw = g->slot_stride / 4;
+	uint64_t m, m0, m1;
 
-	if (!cpu_out)
-		return -1;
-
-	if (numa_node >= 0)
-		num_cpus = get_numa_node_cpus(numa_node, cpu_list, NUMA_MAX_CPUS);
-
-	if (num_cpus > 0) {
-		int even_slots = (num_cpus + 1) / 2;
-
-		if (num_cpus <= 1)
-			return -2;
-
-		int target_idx;
-
-		if (validator_id < even_slots) {
-			target_idx = validator_id * 2;
-		} else {
-			int odd_idx = validator_id - even_slots;
-			target_idx = odd_idx * 2 + 1;
-		}
-
-		target_idx = target_idx % num_cpus;
-		*cpu_out = cpu_list[target_idx];
-		return 0;
+	if (g->dense && wfirst == 0 && wlast + 1 == g->chunk_bytes / 4) {
+		dv_triage(g, d, (const uint32_t *)data, g->chunk_bytes / 4,
+			  dv_chunk_first_word(g, e, lap), 0, t);
+		return;
 	}
 
-	/* Fallback: all system CPUs, skip 0-1 */
-	{
-		long nproc;
-		int total_cpus;
-		int usable_cpus, even_slots, target_cpu;
+	m0 = wfirst / spw;
+	m1 = wlast / spw;
+	if (m1 >= g->ops_per_chunk)
+		m1 = g->ops_per_chunk - 1;
 
-		nproc = sysconf(_SC_NPROCESSORS_ONLN);
-		total_cpus = (nproc > 0) ? (int)nproc : 0;
+	for (m = m0; m <= m1; m++) {
+		const uint8_t *msg = data + m * g->slot_stride;
+		uint32_t base = validation_word_at(g, lap, e->qp_id,
+					e->first_slot + (uint32_t)m, 0);
+		uint64_t lo = m * spw;
+		uint64_t a = (wfirst > lo) ? wfirst - lo : 0;
+		uint64_t b = (wlast < lo + spw - 1) ? wlast - lo : spw - 1;
 
-		if (total_cpus <= 2)
-			return -2;
+		if (a < g->msg_words) {
+			uint64_t hi = (b < g->msg_words) ? b : g->msg_words - 1;
 
-		usable_cpus = total_cpus - 2;  /* Skip CPUs 0-1 */
-		even_slots = usable_cpus / 2;
-
-		if (validator_id < even_slots) {
-			target_cpu = 2 + (validator_id * 2);
-		} else {
-			int odd_idx = validator_id - even_slots;
-
-			target_cpu = 3 + (odd_idx * 2);
-			if (target_cpu >= total_cpus)
-				target_cpu = 2 + ((target_cpu - 2) % usable_cpus);
+			dv_triage(g, d, (const uint32_t *)msg + a, hi - a + 1,
+				  base + g->mul * (uint32_t)a, lo + a, t);
 		}
 
-		*cpu_out = target_cpu;
-		return 0;
+		if (g->msg_tail && a <= g->msg_words && b >= g->msg_words)
+			validation_triage_tail(d,
+					validation_tail_load(msg +
+						g->msg_words * 4),
+					g->msg_tail,
+					base + g->mul * g->msg_words,
+					lo + g->msg_words, t);
 	}
 }
 
-/* Validate one marker transition. Returns 1 if validated, 0 on error. */
-static inline int validate_one_marker(struct host_validator_ctx *vctx,
-				      struct marker_scan_entry *entry,
-				      uint64_t marker_val,
-				      uint64_t chunk_bytes)
+static inline void dv_triage_chunk(const struct validation_geometry *g,
+				   const struct dv_marker *e, uint32_t lap,
+				   struct validation_triage *t)
 {
-	struct host_validation_ctx *ctx = vctx->parent;
+	validation_triage_init(t);
+	dv_triage_range(g, e, lap, 0,
+			(uint64_t)g->ops_per_chunk * (g->slot_stride / 4) - 1,
+			t);
+}
+
+static void dv_record_error(struct host_validation_ctx *ctx,
+			    const struct validation_geometry *g,
+			    const struct validation_triage *t,
+			    enum validation_error_kind kind, uint32_t age,
+			    uint32_t qp, uint32_t chunk)
+{
+	int unclaimed = 0;
+
+	if (atomic_compare_exchange_strong(&ctx->has_error, &unclaimed, 1))
+		validation_fill_error(g, t, kind, age, qp, chunk, &ctx->error);
+
+	atomic_fetch_add(&ctx->errors_found, 1);
+}
+
+/*
+ * Work out what a failed scan actually was, and record it if it is real.
+ * Returns the bytes of the chunk that ended up with no settled answer, or
+ * UINT64_MAX for a REAL error (failed bytes are never credited as validated).
+ *
+ * Words that disagreed are re-read until they stop changing, because data
+ * from another pass means two different things -- the sender is ahead of
+ * this validator, or writes went missing -- and only time and the markers
+ * tell them apart.
+ */
+static uint64_t dv_resolve(struct dv_validator *v, const struct dv_marker *e,
+			   uint64_t marker_val, uint32_t lap)
+{
+	struct host_validation_ctx *ctx = v->parent;
+	const struct validation_geometry *g = &ctx->geom;
+	const struct validation_triage *report;
+	struct validation_triage t, r;
+	struct validation_settle s;
+	int done, marker_moved;
+
+	dv_triage_chunk(g, e, lap, &t);
+
+	/* Read the marker after the triage: a late read can only leave a
+	 * chunk unverified, never turn corruption into a clean pass. */
+	marker_moved = dv_marker_load(e->marker_ptr) != marker_val;
+	done = validation_decide(g, &t, marker_moved,
+				 dv_now_ns(), &s);
+	report = &t;
+
+	while (!done) {
+		cpu_relax();
+
+		validation_triage_init(&r);
+		dv_triage_range(g, e, lap, t.first_nonok, t.last_nonok, &r);
+
+		done = validation_settle_step(&r,
+				dv_marker_load(e->marker_ptr) != marker_val,
+				validation_pred_reached(g, e->chunk_id,
+							marker_val,
+							dv_marker_load(
+								e->pred_marker_ptr)),
+				atomic_load(&ctx->stop_flag),
+				dv_now_ns(), &s);
+		if (done)
+			report = &r;
+	}
+
+	switch (s.verdict) {
+	case VALIDATION_VERDICT_CLEAN:
+	case VALIDATION_VERDICT_LATE:
+		if (s.verdict == VALIDATION_VERDICT_LATE)
+			v->stats.late_writes++;
+		return 0;
+	case VALIDATION_VERDICT_UNVERIFIED:
+		v->stats.unverified_chunks++;
+		v->stats.unverified_bytes += t.nonok_bytes;
+		return t.nonok_bytes;
+	case VALIDATION_VERDICT_REAL:
+	default:
+		break;
+	}
+
+	dv_record_error(ctx, g, report, s.kind, s.age, e->qp_id, e->chunk_id);
+	return UINT64_MAX;
+}
+
+/* --- the validator thread ----------------------------------------------- */
+
+/* Validate one marker transition.  Returns 1 if validated, 0 on a stop. */
+static inline int dv_validate_marker(struct dv_validator *v,
+				     struct dv_marker *e, uint64_t marker_val)
+{
+	struct host_validation_ctx *ctx = v->parent;
+	const struct validation_geometry *g = &ctx->geom;
+	uint64_t payload, unverified;
+	uint32_t lap;
+	uint64_t delta;
+
+	if (marker_val == 0) {
+		e->last_seen = marker_val;
+		return 0;
+	}
 
 	atomic_thread_fence(memory_order_acquire);
 
-	uint8_t expected;
-	if (marker_to_expected_pattern(marker_val, &expected) != 0) {
-		entry->last_seen = marker_val;
-		return 0;
-	}
-
-	uint64_t delta = marker_val - entry->last_seen;
+	delta = marker_val - e->last_seen;
 	if (delta > 1)
-		vctx->stats.skipped_steps += delta - 1;
+		v->stats.skipped_steps += delta - 1;
 
-	// cppcheck-suppress variableScope
-	uint8_t actual_byte = 0;
-	int64_t mismatch = VALIDATE_CHUNK_FN(entry->chunk_data, expected,
-					     chunk_bytes, &actual_byte);
+	lap = validation_marker_lap(g, marker_val);
 
+	payload = (uint64_t)g->ops_per_chunk * g->msg_bytes;
+	unverified = 0;
 
-	// cppcheck-suppress knownConditionTrueFalse
-	// cppcheck-suppress unmatchedSuppression
-	if (mismatch >= 0) {
-		int retry_matched = 0;
-		uint8_t actual_snap = actual_byte;
-		uint8_t fwd_snap[4] = {expected, expected, expected, expected};
-		int fwd_valid = 0;
-		uint64_t tail_bytes = (uint64_t)ctx->payload_size * 2;
-		if (tail_bytes < 256)
-			tail_bytes = 256;
-
-		/* DMA tail retry */
-		if ((uint64_t)mismatch >= chunk_bytes - tail_bytes) {
-			cpu_relax();
-			cpu_relax();
-
-			// cppcheck-suppress variableScope
-			uint8_t retry_actual = 0;
-			int64_t retry = VALIDATE_CHUNK_FN(
-				entry->chunk_data + mismatch, expected,
-				chunk_bytes - (uint64_t)mismatch,
-				&retry_actual);
-
-			// cppcheck-suppress knownConditionTrueFalse
-			// cppcheck-suppress unmatchedSuppression
-			if (retry < 0) {
-				retry_matched = 1;
-			} else {
-				mismatch = mismatch + retry;
-				actual_byte = retry_actual;
-			}
-		}
-
-		/* Forward-byte snapshot */
-		if (!retry_matched && (uint64_t)(mismatch + 4) < chunk_bytes) {
-			const uint8_t *snap = entry->chunk_data + mismatch;
-			actual_snap = snap[0];
-			fwd_snap[0] = snap[1];
-			fwd_snap[1] = snap[2];
-			fwd_snap[2] = snap[3];
-			fwd_snap[3] = snap[4];
-			fwd_valid = 1;
-		}
-
-		enum validation_mismatch_type mtype =
-			classify_validation_mismatch(
-				(uint64_t)mismatch, chunk_bytes,
-				ctx->payload_size, expected,
-				actual_snap, retry_matched, fwd_snap, fwd_valid);
-
-		if (mtype == VALIDATION_MISMATCH_STALE) {
-			vctx->stats.dma_stale_retries++;
-	} else if (mtype == VALIDATION_MISMATCH_RACE) {
-		vctx->stats.race_overwrites++;
-	} else {
-			uint64_t error_offset = mismatch % ctx->payload_size;
-
-			int expected_no_error = 0;
-			if (atomic_compare_exchange_strong(
-				&ctx->error.has_error,
-				&expected_no_error, 1)) {
-				ctx->error.qp_id = entry->qp_id;
-				ctx->error.chunk_id = entry->chunk_id;
-				ctx->error.byte_offset = error_offset;
-				ctx->error.expected = expected;
-				ctx->error.actual = actual_byte;
-			}
-			atomic_fetch_add(&ctx->stats.errors_found, 1);
-		}
+	if (dv_scan_chunk(g, e, lap)) {
+		unverified = dv_resolve(v, e, marker_val, lap);
 	}
 
-	vctx->stats.work_items_processed += ctx->ops_per_chunk;
-	vctx->stats.bytes_validated += chunk_bytes;
-	entry->last_seen = marker_val;
+	v->stats.work_items_processed += g->ops_per_chunk;
+	if (unverified == UINT64_MAX) {
+		e->last_seen = marker_val;
+		return 1;
+	}
+
+	/* Only the bytes that were read holding the value this pass wrote
+	 * count as checked.  A chunk the sender was rewriting contributes
+	 * the words that were still right and nothing else. */
+	v->stats.bytes_validated += payload - unverified;
+	if (!unverified)
+		v->stats.chunks_validated++;
+	e->last_seen = marker_val;
 
 	return 1;
 }
 
-/* --- Sharded inline validator thread --- */
-
-static void *validator_thread_fn(void *arg)
+static void *dv_validator_thread(void *arg)
 {
-	struct host_validator_ctx *vctx = (struct host_validator_ctx *)arg;
-	struct host_validation_ctx *ctx = vctx->parent;
+	struct dv_validator *v = (struct dv_validator *)arg;
+	struct host_validation_ctx *ctx = v->parent;
+	struct dv_marker *my_markers = v->own_markers;
+	uint32_t my_marker_count = v->own_marker_count;
 
-	uint64_t chunk_bytes = (uint64_t)ctx->ops_per_chunk * ctx->payload_size;
-
-	/* Re-poll in WRITE mode only: drains bursty markers depth-first */
-	int repoll = (ctx->validation_mode == VALIDATION_MODE_WRITE)
-		     && (chunk_bytes <= VALIDATION_REPOLL_THRESHOLD_BYTES);
-
+	/* Re-poll in WRITE mode only: drains bursty markers depth-first. */
+	int repoll = ctx->validation_mode == VALIDATION_MODE_WRITE &&
+		     ctx->geom.chunk_bytes <= DV_REPOLL_THRESHOLD_BYTES;
 	int should_run = 1;
 	uint32_t spin_count = 0;
 
-	struct marker_scan_entry *my_markers = vctx->own_markers;
-	uint32_t my_marker_count = vctx->own_marker_count;
+	/* Observed inter-chunk gap, smoothed; 0 until two chunks have been
+	 * seen, because the first one measures connection setup. */
+	uint64_t gap_ns = 0;
+	uint64_t last_hit_ns = dv_now_ns();
+	int have_hit = 0;
 
-	atomic_store(&vctx->running, 1);
-	atomic_fetch_add(&ctx->control.validators_running, 1);
+	/* Placement was planned at init; claim it before announcing that this
+	 * validator is up, so start() can report the final map once every
+	 * thread is running. */
+	dv_affinity_apply(ctx->affinity, v->id);
 
-#ifdef __linux__
-	{
-		int target_cpu;
-		int pin_ret = choose_validator_cpu(vctx->id,
-						   ctx->numa_node,
-						   &target_cpu);
-
-		if (pin_ret == 0) {
-			cpu_set_t cpuset;
-			CPU_ZERO(&cpuset);
-			CPU_SET(target_cpu, &cpuset);
-			if (pthread_setaffinity_np(pthread_self(),
-						   sizeof(cpu_set_t),
-						   &cpuset) != 0 && ctx->debug_enabled) {
-				fprintf(stderr, VALIDATION_LOG_PREFIX
-					" Validator[%d] failed to pin to CPU %d: %s\n",
-					vctx->id, target_cpu, strerror(errno));
-			}
-		} else if (pin_ret == -2) {
-			HDBG("Validator[%d] skipping CPU pinning "
-			     "(too few CPUs on NUMA %d)\n",
-			     vctx->id, ctx->numa_node);
-		}
-	}
+#if defined(__linux__) && defined(PR_SET_TIMERSLACK)
+	prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
 #endif
 
-	/* ========== MAIN LOOP: Poll own markers, validate inline ========== */
+	atomic_store(&v->running, 1);
+	atomic_fetch_add(&ctx->validators_running, 1);
+
 	while (should_run) {
 		int found_work = 0;
+		uint32_t m;
 
-		vctx->stats.scan_cycles++;
+		v->stats.scan_cycles++;
 
-		for (uint32_t m = 0; m < my_marker_count; m++) {
-			struct marker_scan_entry *entry = &my_markers[m];
+		for (m = 0; m < my_marker_count; m++) {
+			struct dv_marker *e = &my_markers[m];
+			uint64_t marker_val;
 
-		if (m + 1 < my_marker_count)
-				__builtin_prefetch((const void *)my_markers[m + 1].marker_ptr, 0, 0);
+			if (m + 1 < my_marker_count)
+				__builtin_prefetch((const void *)
+					my_markers[m + 1].marker_ptr, 0, 0);
 
-		uint64_t marker_val = *entry->marker_ptr;
-			if (marker_val != entry->last_seen && marker_val != 0) {
-			do {
+			marker_val = dv_marker_load(e->marker_ptr);
+			while (marker_val != e->last_seen && marker_val != 0) {
 				found_work = 1;
-				vctx->stats.markers_hit++;
+				v->stats.markers_hit++;
 
-			if (!validate_one_marker(vctx, entry,
-						 marker_val,
-						 chunk_bytes))
+				if (!dv_validate_marker(v, e, marker_val))
+					break;
+				if (!repoll)
 					break;
 
-			marker_val = *entry->marker_ptr;
-			} while (repoll
-				 && marker_val != entry->last_seen
-				 && marker_val != 0);
+				marker_val = dv_marker_load(e->marker_ptr);
 			}
 
-			vctx->stats.markers_scanned++;
+			v->stats.markers_scanned++;
 		}
 
 		if (!found_work) {
-			cpu_relax();
-			if (++spin_count >= VALIDATOR_SPIN_CHECK_INTERVAL) {
+			if (++spin_count < DV_SPIN_CHECK_INTERVAL) {
+				cpu_relax();
+			} else {
 				spin_count = 0;
-				should_run = !atomic_load(&ctx->control.stop_flag);
+				should_run = !atomic_load(&ctx->stop_flag);
+				if (should_run)
+					dv_idle_backoff(gap_ns, last_hit_ns);
 			}
 		} else {
+			uint64_t now = dv_now_ns();
+
 			spin_count = 0;
+
+			if (have_hit) {
+				uint64_t sample = now - last_hit_ns;
+
+				gap_ns = gap_ns
+					 ? (gap_ns * 7 + sample) / 8
+					 : sample;
+			}
+			have_hit = 1;
+			last_hit_ns = now;
 		}
 	}
 
-	/* Final drain */
-	for (uint32_t m = 0; m < my_marker_count; m++) {
-		struct marker_scan_entry *entry = &my_markers[m];
-		uint64_t marker_val = *entry->marker_ptr;
+	/* Final drain. */
+	{
+		uint32_t m;
 
-		if (marker_val == entry->last_seen || marker_val == 0)
-			continue;
+		for (m = 0; m < my_marker_count; m++) {
+			struct dv_marker *e = &my_markers[m];
+			uint64_t marker_val = dv_marker_load(e->marker_ptr);
 
-		vctx->stats.markers_hit++;
-		validate_one_marker(vctx, entry, marker_val,
-				    chunk_bytes);
+			if (marker_val == e->last_seen || marker_val == 0)
+				continue;
+
+			v->stats.markers_hit++;
+			dv_validate_marker(v, e, marker_val);
+		}
 	}
 
-	atomic_store(&vctx->running, 0);
-	atomic_fetch_sub(&ctx->control.validators_running, 1);
+	atomic_store(&v->running, 0);
+	atomic_fetch_sub(&ctx->validators_running, 1);
 
 	return NULL;
 }
 
-/* --- Internal helpers for init / destroy --- */
+/* --- init and teardown -------------------------------------------------- */
 
-/* Free all validator threads and marker arrays (NULL-safe, idempotent). */
-static void free_validators(void)
+/* Join every started thread and free the marker arrays.  Idempotent. */
+static void dv_free_validators(struct host_validation_ctx *ctx)
 {
 	int i;
 
-	if (!g_host_ctx.validators)
+	if (!ctx->validators)
 		return;
 
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		if (g_host_ctx.validators[i].thread) {
-			pthread_join(g_host_ctx.validators[i].thread, NULL);
-			g_host_ctx.validators[i].thread = 0;
+	for (i = 0; i < ctx->num_validators; i++) {
+		if (ctx->validators[i].thread_live) {
+			pthread_join(ctx->validators[i].thread, NULL);
+			ctx->validators[i].thread_live = 0;
 		}
-		free(g_host_ctx.validators[i].own_markers);
-		g_host_ctx.validators[i].own_markers = NULL;
+		free(ctx->validators[i].own_markers);
+		ctx->validators[i].own_markers = NULL;
 	}
-	free(g_host_ctx.validators);
-	g_host_ctx.validators = NULL;
+	free(ctx->validators);
+	ctx->validators = NULL;
 }
 
-/* Debug-only: print per-validator marker/QP distribution. */
-static void debug_print_marker_distribution(uint32_t num_qps,
-					    const uint32_t *marker_counts)
+static void dv_print_marker_distribution(const struct host_validation_ctx *ctx)
 {
+	uint32_t num_qps = ctx->geom.num_qps;
+	uint32_t mask_words = (num_qps + 31) / 32;
 	int i;
-	uint32_t nv = (uint32_t)g_host_ctx.num_validators;
-	uint32_t tm = g_host_ctx.total_markers;
-	uint32_t base_count = tm / nv;
-	uint32_t remainder  = tm % nv;
 
-	printf(VALIDATION_LOG_PREFIX " Marker distribution "
-	       "(QP-balanced hybrid, base=%u, remainder=%u):\n",
-	       base_count, remainder);
+	printf(VALIDATION_LOG_PREFIX " Marker distribution over %d validators"
+	       " (%u markers):\n", ctx->num_validators, ctx->total_markers);
 
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		uint32_t qp_count = 0;
-		uint32_t mask_words = (num_qps + 31) / 32;
+	for (i = 0; i < ctx->num_validators; i++) {
+		const struct dv_validator *v = &ctx->validators[i];
 		uint32_t *qp_mask = calloc(mask_words, sizeof(uint32_t));
+		uint32_t qp_count = 0;
 
 		if (qp_mask) {
-			for (uint32_t s = 0; s < marker_counts[i]; s++) {
-				uint32_t q = g_host_ctx.validators[i].own_markers[s].qp_id;
-				qp_mask[q / 32] |= (1u << (q % 32));
+			uint32_t s, w, b;
+
+			for (s = 0; s < v->own_marker_count; s++) {
+				uint32_t q = v->own_markers[s].qp_id;
+
+				qp_mask[q / 32] |= 1u << (q % 32);
 			}
-			for (uint32_t w = 0; w < mask_words; w++)
-				for (uint32_t b = 0; b < 32; b++)
+			for (w = 0; w < mask_words; w++)
+				for (b = 0; b < 32; b++)
 					if (qp_mask[w] & (1u << b))
 						qp_count++;
 			free(qp_mask);
 		}
-		printf("  Validator[%d]: %u markers across %u QPs\n",
-		       i, g_host_ctx.validators[i].own_marker_count, qp_count);
+		printf("  Validator[%d]: %u markers across %u QPs\n", i,
+		       v->own_marker_count, qp_count);
 	}
 }
 
 /*
- * QP-balanced hybrid marker distribution.
+ * Walk markers in chunk-major, QP-interleaved order so each validator gets
+ * markers from all (or most) QPs, which balances the load regardless of
+ * per-QP traffic skew.  Each validator's markers are then sorted by index,
+ * so its polling walks memory forwards.
  *
- * Walk markers in chunk-major, QP-interleaved order so each validator
- * gets markers from all (or most) QPs — balances load regardless of
- * per-QP traffic skew.  After assignment, sort each validator's
- * markers by memory address for cache-line reuse.
- *
- * Returns 0 on success, -1 on allocation failure (cleans up on error).
+ * Returns 0 on success, -1 on allocation failure.
  */
-static int distribute_markers(uint32_t num_qps, uint32_t chunks_per_qp,
-			      uint32_t ops_per_chunk, uint64_t payload_size)
+static int dv_distribute_markers(struct host_validation_ctx *ctx)
 {
-	int i;
-	uint32_t qp, chunk, idx;
-	uint32_t nv = (uint32_t)g_host_ctx.num_validators;
-	uint32_t tm = g_host_ctx.total_markers;
+	const struct validation_geometry *g = &ctx->geom;
+	uint32_t num_qps = g->num_qps;
+	uint32_t chunks_per_qp = g->chunks_per_qp;
+	uint32_t nv = (uint32_t)ctx->num_validators;
+	uint32_t tm = ctx->total_markers;
 	uint32_t base_count = tm / nv;
-	uint32_t remainder  = tm % nv;
+	uint32_t remainder = tm % nv;
+	uint32_t *order;
+	uint32_t pos = 0, logical_pos = 0;
+	uint32_t qp, chunk;
+	int i;
 
-	/* Phase 1: Build QP-interleaved logical order */
-	uint32_t *logical_order = (uint32_t *)calloc(tm, sizeof(uint32_t));
-	if (!logical_order) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Failed to allocate logical order array\n");
+	order = calloc(tm, sizeof(*order));
+	if (!order) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" could not allocate the marker order\n");
 		return -1;
 	}
-	{
-		uint32_t pos = 0;
-		for (chunk = 0; chunk < chunks_per_qp; chunk++)
-			for (qp = 0; qp < num_qps; qp++)
-				logical_order[pos++] = qp * chunks_per_qp + chunk;
-	}
 
-	/* Phase 2: Count markers per validator */
-	uint32_t *marker_counts = (uint32_t *)calloc(nv, sizeof(uint32_t));
-	if (!marker_counts) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Failed to allocate marker counts\n");
-		free(logical_order);
-		return -1;
-	}
-	for (i = 0; i < g_host_ctx.num_validators; i++)
-		marker_counts[i] = base_count + ((uint32_t)i < remainder ? 1 : 0);
+	for (chunk = 0; chunk < chunks_per_qp; chunk++)
+		for (qp = 0; qp < num_qps; qp++)
+			order[pos++] = qp * chunks_per_qp + chunk;
 
-	/* Phase 3: Allocate per-validator marker arrays */
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		g_host_ctx.validators[i].own_marker_count = marker_counts[i];
-		g_host_ctx.validators[i].own_markers = (struct marker_scan_entry *)calloc(
-			marker_counts[i], sizeof(struct marker_scan_entry));
-		if (!g_host_ctx.validators[i].own_markers) {
-			fprintf(stderr, VALIDATION_LOG_PREFIX " Failed to allocate "
-				"marker array for validator %d\n", i);
-			free(marker_counts);
-			free(logical_order);
+	for (i = 0; i < ctx->num_validators; i++) {
+		struct dv_validator *v = &ctx->validators[i];
+		uint32_t count = base_count + ((uint32_t)i < remainder ? 1 : 0);
+		uint32_t *mine = order + logical_pos;
+		uint32_t a, slot;
+
+		logical_pos += count;
+		v->own_marker_count = count;
+		v->own_markers = calloc(count ? count : 1,
+					sizeof(*v->own_markers));
+		if (!v->own_markers) {
+			fprintf(stderr, VALIDATION_LOG_PREFIX
+				" could not allocate validator %d's markers\n",
+				i);
+			free(order);
 			return -1;
 		}
-	}
 
-	/* Phase 4: Assign + sort markers per validator */
-	uint32_t logical_pos = 0;
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		uint32_t count = marker_counts[i];
-		uint32_t *vindices = logical_order + logical_pos;
-		logical_pos += count;
-
-		/* Insertion sort by marker index (array is tiny) */
-		for (uint32_t a = 1; a < count; a++) {
-			uint32_t key = vindices[a];
+		/* Insertion sort: the array is tiny. */
+		for (a = 1; a < count; a++) {
+			uint32_t key = mine[a];
 			int b = (int)a - 1;
-			while (b >= 0 && vindices[b] > key) {
-				vindices[b + 1] = vindices[b];
+
+			while (b >= 0 && mine[b] > key) {
+				mine[b + 1] = mine[b];
 				b--;
 			}
-			vindices[b + 1] = key;
+			mine[b + 1] = key;
 		}
 
-		/* Populate marker scan entries in sorted order */
-		for (uint32_t slot = 0; slot < count; slot++) {
-			idx = vindices[slot];
+		for (slot = 0; slot < count; slot++) {
+			uint32_t idx = mine[slot];
+			struct dv_marker *e = &v->own_markers[slot];
+
 			qp = idx / chunks_per_qp;
 			chunk = idx % chunks_per_qp;
 
-			struct marker_scan_entry *entry =
-				&g_host_ctx.validators[i].own_markers[slot];
-
-			entry->marker_ptr = &g_host_ctx.tail_markers[idx];
-			entry->last_seen = 0;
-			entry->qp_id = qp;
-			entry->chunk_id = chunk;
-			entry->chunk_data = g_host_ctx.recv_slots +
-				(uint64_t)(qp * g_host_ctx.slots_per_qp +
-					   chunk * ops_per_chunk)
-				* payload_size;
+			e->marker_ptr = &ctx->tail_markers[idx];
+			e->pred_marker_ptr = &ctx->tail_markers[
+				qp * chunks_per_qp +
+				validation_pred_chunk(g, chunk)];
+			e->last_seen = 0;
+			e->qp_id = qp;
+			e->chunk_id = chunk;
+			e->first_slot = chunk * g->ops_per_chunk;
+			e->chunk_data = ctx->recv_slots +
+					(uint64_t)qp * g->qp_ring_bytes +
+					(uint64_t)chunk * g->chunk_bytes;
 		}
 	}
 
-	if (g_host_ctx.debug_enabled)
-		debug_print_marker_distribution(num_qps, marker_counts);
-
-	free(logical_order);
-	free(marker_counts);
+	free(order);
 	return 0;
 }
-
-/* --- Public API (implements memory_ctx interface) --- */
 
 int host_validation_init(struct memory_ctx *ctx,
 			 const struct validation_config *cfg)
 {
-	struct host_memory_ctx *host_ctx = container_of(ctx, struct host_memory_ctx, base);
-	int i;
+	struct host_memory_ctx *host_ctx =
+		container_of(ctx, struct host_memory_ctx, base);
+	struct host_validation_ctx *c;
+	const struct validation_geometry *geom;
+	int desired_validators, i;
 
-	void *buffer_base = cfg->buffer_base;
-	uint64_t markers_offset = cfg->markers_offset;
-	uint64_t recv_slots_offset = cfg->recv_slots_offset;
-	uint64_t payload_size = cfg->payload_size;
-	uint32_t ops_per_chunk = cfg->ops_per_chunk;
-	uint32_t num_qps = cfg->num_qps;
-	uint32_t chunks_per_qp = cfg->chunks_per_qp;
-	int validation_mode = cfg->validation_mode;
-	int debug_enabled = cfg->debug_enabled;
+	/* Pick the scan path here, while there is still only one thread. */
+	dv_simd_init();
 
-	if (g_host_ctx.initialized) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Already initialized\n");
+	if (!cfg || !cfg->buffer_base) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" no buffer to validate\n");
 		return -1;
 	}
 
-	if (!buffer_base) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " NULL buffer_base\n");
+	if (host_ctx->validation_ctx) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" already initialised\n");
 		return -1;
 	}
 
-	if (chunks_per_qp < 1 || chunks_per_qp > VALIDATION_MAX_CHUNKS_PER_QP) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " chunks_per_qp=%u out of range [1,%d]\n",
-			chunks_per_qp, VALIDATION_MAX_CHUNKS_PER_QP);
+	geom = &cfg->geom;
+
+	if (geom->chunks_per_qp < 1 ||
+	    geom->chunks_per_qp > VALIDATION_MAX_CHUNKS_PER_QP) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" chunks_per_qp=%u outside [1,%d]\n",
+			geom->chunks_per_qp, VALIDATION_MAX_CHUNKS_PER_QP);
 		return -1;
 	}
 
-	memset(&g_host_ctx, 0, sizeof(g_host_ctx));
-
-	g_host_ctx.buffer_base = buffer_base;
-	g_host_ctx.markers_offset = markers_offset;
-	g_host_ctx.recv_slots_offset = recv_slots_offset;
-	g_host_ctx.payload_size = payload_size;
-	g_host_ctx.ops_per_chunk = ops_per_chunk;
-	g_host_ctx.num_qps = num_qps;
-	g_host_ctx.chunks_per_qp = chunks_per_qp;
-	g_host_ctx.slots_per_qp = ops_per_chunk * chunks_per_qp;
-	g_host_ctx.validation_mode = validation_mode;
-	g_host_ctx.debug_enabled = debug_enabled;
-	g_host_ctx.numa_node = cfg->numa_node;
-
-	g_host_ctx.tail_markers = (volatile uint64_t *)((uint8_t *)buffer_base + markers_offset);
-	g_host_ctx.recv_slots = (uint8_t *)buffer_base + recv_slots_offset;
-	g_host_ctx.total_markers = num_qps * chunks_per_qp;
-
-	g_host_ctx.num_validators = get_num_validators(num_qps, chunks_per_qp,
-						       validation_mode,
-						       g_host_ctx.numa_node);
-
-	HDBG("Init: buffer_base=%p, markers_offset=%lu, recv_slots_offset=%lu, "
-	     "payload=%lu, ops_per_chunk=%u, num_qps=%u, num_validators=%d, "
-	     "chunks_per_qp=%u, total_markers=%u, numa_node=%d\n",
-	     buffer_base, (unsigned long)markers_offset,
-	     (unsigned long)recv_slots_offset, (unsigned long)payload_size,
-	     ops_per_chunk, num_qps, g_host_ctx.num_validators,
-	     chunks_per_qp, g_host_ctx.total_markers, g_host_ctx.numa_node);
-	HDBG("Architecture: Sharded Inline Validation (no monitor, no queues)\n");
-	HDBG("Whole-chunk validation: %lu bytes per chunk (%u ops x %lu payload)\n",
-	     (unsigned long)((uint64_t)ops_per_chunk * payload_size),
-	     ops_per_chunk, (unsigned long)payload_size);
-
-	{
-		size_t alloc_size = g_host_ctx.num_validators *
-				    sizeof(struct host_validator_ctx);
-		g_host_ctx.validators = (struct host_validator_ctx *)
-			aligned_alloc(128, alloc_size);
-		if (!g_host_ctx.validators) {
-			fprintf(stderr, VALIDATION_LOG_PREFIX " Failed to allocate "
-				"validator contexts\n");
-			return -1;
-		}
-		memset(g_host_ctx.validators, 0, alloc_size);
-	}
-
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		g_host_ctx.validators[i].id = i;
-		g_host_ctx.validators[i].parent = &g_host_ctx;
-		atomic_store(&g_host_ctx.validators[i].running, 0);
-	}
-
-	if (distribute_markers(num_qps, chunks_per_qp, ops_per_chunk,
-			       payload_size) != 0) {
-		free_validators();
+	c = calloc(1, sizeof(*c));
+	if (!c) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX " out of memory\n");
 		return -1;
 	}
 
-	atomic_store(&g_host_ctx.stats.errors_found, 0);
-	atomic_store(&g_host_ctx.error.has_error, 0);
-	atomic_store(&g_host_ctx.control.stop_flag, 0);
-	atomic_store(&g_host_ctx.control.validators_running, 0);
+	c->buffer_base = cfg->buffer_base;
+	c->geom = *geom;
+	c->validation_mode = cfg->validation_mode;
+	c->debug_enabled = cfg->debug_enabled;
+	c->numa_node = cfg->numa_node;
 
-	host_ctx->validation_ctx = &g_host_ctx;
-	g_host_ctx.initialized = 1;
+	c->tail_markers = (volatile uint64_t *)
+		((uint8_t *)cfg->buffer_base + cfg->markers_offset);
+	c->recv_slots = (uint8_t *)cfg->buffer_base + cfg->recv_slots_offset;
+	c->total_markers = geom->num_qps * geom->chunks_per_qp;
 
-	HDBG("Initialization complete with %d sharded validators\n",
-	     g_host_ctx.num_validators);
+	desired_validators = dv_num_validators(
+		geom, cfg->validation_mode, c->numa_node);
+	c->affinity = dv_affinity_plan(
+		desired_validators, c->numa_node, c->debug_enabled);
+	c->num_validators = c->affinity ? c->affinity->num : 1;
+
+	atomic_store(&c->errors_found, 0);
+	atomic_store(&c->has_error, 0);
+	atomic_store(&c->stop_flag, 0);
+	atomic_store(&c->validators_running, 0);
+
+	c->validators = aligned_alloc(128, (size_t)c->num_validators *
+					    sizeof(*c->validators));
+	if (!c->validators) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" could not allocate validator contexts\n");
+		dv_affinity_destroy(c->affinity);
+		free(c);
+		return -1;
+	}
+	memset(c->validators, 0,
+	       (size_t)c->num_validators * sizeof(*c->validators));
+
+	for (i = 0; i < c->num_validators; i++) {
+		c->validators[i].id = i;
+		c->validators[i].parent = c;
+		atomic_store(&c->validators[i].running, 0);
+	}
+
+	if (dv_distribute_markers(c) != 0) {
+		dv_free_validators(c);
+		dv_affinity_destroy(c->affinity);
+		free(c);
+		return -1;
+	}
+
+	host_ctx->validation_ctx = c;
+
+	HDBG(c, "%s payload, %s scan, %d validators, %u markers,"
+	     " NUMA node %d\n",
+	     validation_algorithm_str(
+		     (enum validation_algorithm)geom->algorithm),
+	     host_validation_simd_name(), c->num_validators, c->total_markers,
+	     c->numa_node);
+	HDBG(c, "chunk %lu bytes (%u x %lu), %s\n",
+	     (unsigned long)geom->chunk_bytes, geom->ops_per_chunk,
+	     (unsigned long)geom->slot_stride,
+	     geom->dense ? "one contiguous ramp" : "per-message");
+
+	if (c->debug_enabled)
+		dv_print_marker_distribution(c);
 
 	return 0;
 }
 
 int host_validation_start(struct memory_ctx *ctx)
 {
+	struct host_validation_ctx *c = dv_ctx_of(ctx);
 	int i;
-	(void)ctx;
 
-	if (!g_host_ctx.initialized) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Not initialized\n");
+	if (!c) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX " not initialised\n");
 		return -1;
 	}
 
-	if (atomic_load(&g_host_ctx.control.validators_running) > 0) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Already running\n");
+	if (atomic_load(&c->validators_running) > 0) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX " already running\n");
 		return -1;
 	}
 
-	atomic_store(&g_host_ctx.control.stop_flag, 0);
+	atomic_store(&c->stop_flag, 0);
 
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		if (pthread_create(&g_host_ctx.validators[i].thread, NULL,
-		                   validator_thread_fn, &g_host_ctx.validators[i]) != 0) {
-			fprintf(stderr, VALIDATION_LOG_PREFIX " Failed to create "
-				"validator thread %d\n", i);
-			atomic_store(&g_host_ctx.control.stop_flag, 1);
-			for (int j = 0; j < i; j++)
-				pthread_join(g_host_ctx.validators[j].thread, NULL);
+	for (i = 0; i < c->num_validators; i++) {
+		if (pthread_create(&c->validators[i].thread, NULL,
+				   dv_validator_thread,
+				   &c->validators[i]) != 0) {
+			fprintf(stderr, VALIDATION_LOG_PREFIX
+				" could not create validator thread %d\n", i);
+			atomic_store(&c->stop_flag, 1);
+			dv_free_validators(c);
 			return -1;
 		}
+		c->validators[i].thread_live = 1;
 	}
 
-	while (atomic_load(&g_host_ctx.control.validators_running) <
-	       g_host_ctx.num_validators) {
+	while (atomic_load(&c->validators_running) < c->num_validators)
 		cpu_relax();
+
+	/* Every validator has applied its slot by now, so the map is final. */
+	if (c->debug_enabled) {
+		printf(VALIDATION_LOG_PREFIX " Validator CPU placement:\n");
+		dv_affinity_print_map(c->affinity);
+	}
+	if (dv_affinity_degraded(c->affinity)) {
+		char summary[256];
+
+		dv_affinity_summary(c->affinity, summary, sizeof(summary));
+		fprintf(stderr, VALIDATION_LOG_PREFIX " WARNING: %s."
+			" Validation coverage may drop.\n", summary);
 	}
 
 	return 0;
 }
 
 int host_validation_stop(struct memory_ctx *ctx,
-                         struct data_validation_result *result)
+			 struct data_validation_result *result)
 {
+	struct host_validation_ctx *c = dv_ctx_of(ctx);
+	uint64_t work_items = 0;
 	int i;
-	(void)ctx;
 
-	if (!g_host_ctx.initialized) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Not initialized\n");
+	if (!c) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX " not initialised\n");
 		return -1;
 	}
-
 	if (!result) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " NULL result pointer\n");
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" no result to report into\n");
 		return -1;
 	}
 
-	atomic_store(&g_host_ctx.control.stop_flag, 1);
+	atomic_store(&c->stop_flag, 1);
 
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		if (g_host_ctx.validators[i].thread) {
-			pthread_join(g_host_ctx.validators[i].thread, NULL);
-			g_host_ctx.validators[i].thread = 0;
+	for (i = 0; i < c->num_validators; i++)
+		if (c->validators[i].thread_live) {
+			pthread_join(c->validators[i].thread, NULL);
+			c->validators[i].thread_live = 0;
 		}
+
+	memset(result, 0, sizeof(*result));
+
+	for (i = 0; i < c->num_validators; i++) {
+		const struct dv_validator_stats *s = &c->validators[i].stats;
+
+		result->chunks_validated += s->chunks_validated;
+		result->bytes_validated += s->bytes_validated;
+		result->markers_scanned += s->markers_scanned;
+		result->markers_hit += s->markers_hit;
+		result->skipped_steps += s->skipped_steps;
+		result->unverified_chunks += s->unverified_chunks;
+		result->unverified_bytes += s->unverified_bytes;
+		result->late_writes += s->late_writes;
+		work_items += s->work_items_processed;
 	}
 
-	uint64_t total_chunks = 0;
-	uint64_t total_bytes = 0;
-	uint64_t total_markers_scanned = 0;
-	uint64_t total_markers_hit = 0;
-	uint64_t total_skipped_steps = 0;
-	uint64_t total_race_overwrites = 0;
-	uint64_t total_dma_stale_retries = 0;
+	result->errors_found = (uint64_t)atomic_load(&c->errors_found);
+	result->passed = result->errors_found == 0;
+	if (!result->passed)
+		result->error = c->error;
 
-	for (i = 0; i < g_host_ctx.num_validators; i++) {
-		total_chunks += g_host_ctx.validators[i].stats.work_items_processed;
-		total_bytes += g_host_ctx.validators[i].stats.bytes_validated;
-		total_markers_scanned += g_host_ctx.validators[i].stats.markers_scanned;
-		total_markers_hit += g_host_ctx.validators[i].stats.markers_hit;
-		total_skipped_steps += g_host_ctx.validators[i].stats.skipped_steps;
-		total_race_overwrites += g_host_ctx.validators[i].stats.race_overwrites;
-		total_dma_stale_retries += g_host_ctx.validators[i].stats.dma_stale_retries;
-	}
-
-	result->chunks_validated = total_chunks;
-	result->bytes_validated = total_bytes;
-	result->errors_found = (uint64_t)atomic_load(&g_host_ctx.stats.errors_found);
-	result->passed = (result->errors_found == 0) ? 1 : 0;
-
-	result->markers_scanned = total_markers_scanned;
-	result->markers_hit = total_markers_hit;
-	result->skipped_steps = total_skipped_steps;
-	result->queue_full_drops = 0;
-	result->stale_work_skips = 0;
-	result->race_overwrites = total_race_overwrites;
-	result->dma_stale_retries = total_dma_stale_retries;
-
-	if (!result->passed) {
-		result->error_qp_id = g_host_ctx.error.qp_id;
-		result->error_chunk_id = g_host_ctx.error.chunk_id;
-		result->error_byte_offset = g_host_ctx.error.byte_offset;
-		result->error_expected = g_host_ctx.error.expected;
-		result->error_actual = g_host_ctx.error.actual;
-	}
-
-	if (g_host_ctx.debug_enabled) {
+	if (c->debug_enabled) {
 		printf("\n--- Per-Validator Breakdown ---\n");
-		for (i = 0; i < g_host_ctx.num_validators; i++) {
-			struct host_validator_stats *vs =
-				&g_host_ctx.validators[i].stats;
-			double share = 0.0;
-			if (total_chunks > 0)
-				share = 100.0 * vs->work_items_processed /
-					total_chunks;
+		for (i = 0; i < c->num_validators; i++) {
+			const struct dv_validator *v = &c->validators[i];
+			double share = work_items
+				       ? 100.0 * v->stats.work_items_processed /
+					 work_items
+				       : 0.0;
 
-			printf("  Validator[%d]: %lu slots (%.1f%%), "
-			       "%u markers owned, "
-			       "%lu hits / %lu scans",
-			       i,
-			       (unsigned long)vs->work_items_processed,
-			       share,
-			       g_host_ctx.validators[i].own_marker_count,
-			       (unsigned long)vs->markers_hit,
-			       (unsigned long)vs->markers_scanned);
-			if (vs->race_overwrites || vs->dma_stale_retries)
-				printf(", races=%lu, retries=%lu",
-				       (unsigned long)vs->race_overwrites,
-				       (unsigned long)vs->dma_stale_retries);
+			printf("  Validator[%d]: %lu slots (%.1f%%), %u markers"
+			       " owned, %lu hits / %lu scans", i,
+			       (unsigned long)v->stats.work_items_processed,
+			       share, v->own_marker_count,
+			       (unsigned long)v->stats.markers_hit,
+			       (unsigned long)v->stats.markers_scanned);
+			if (v->stats.unverified_chunks || v->stats.late_writes)
+				printf(", unverified=%lu, late=%lu",
+				       (unsigned long)v->stats.unverified_chunks,
+				       (unsigned long)v->stats.late_writes);
 			printf("\n");
 		}
 		printf("---\n");
@@ -1193,15 +1327,18 @@ int host_validation_stop(struct memory_ctx *ctx,
 
 void host_validation_destroy(struct memory_ctx *ctx)
 {
-	struct host_memory_ctx *host_ctx = container_of(ctx, struct host_memory_ctx, base);
+	struct host_memory_ctx *host_ctx =
+		container_of(ctx, struct host_memory_ctx, base);
+	struct host_validation_ctx *c = host_ctx->validation_ctx;
 
-	if (!g_host_ctx.initialized)
+	if (!c)
 		return;
 
-	atomic_store(&g_host_ctx.control.stop_flag, 1);
-	free_validators();
+	atomic_store(&c->stop_flag, 1);
+	dv_free_validators(c);
+	dv_affinity_destroy(c->affinity);
 
 	host_ctx->validation_ctx = NULL;
-	g_host_ctx.initialized = 0;
-	HDBG("Destroyed\n");
+	HDBG(c, "destroyed\n");
+	free(c);
 }

@@ -141,6 +141,14 @@ int main(int argc, char *argv[])
 		goto free_devname;
 	}
 
+	/* Negotiate parameters.  Before any allocation, so that a peer which
+	 * disagrees -- including about data validation -- costs nothing. */
+	if (negotiate_params(&ctx, &user_comm, &user_param)) {
+		fprintf(stderr, " Failed to negotiate parameters\n");
+		dealloc_comm_struct(&user_comm,&user_param);
+		goto free_devname;
+	}
+
 	MAIN_ALLOC(my_dest , struct pingpong_dest , user_param.num_of_qps , free_rdma_params);
 	memset(my_dest, 0, sizeof(struct pingpong_dest)*user_param.num_of_qps);
 	MAIN_ALLOC(rem_dest , struct pingpong_dest , user_param.num_of_qps , free_my_dest);
@@ -149,13 +157,6 @@ int main(int argc, char *argv[])
 	/* Allocating arrays needed for the test. */
 	if(alloc_ctx(&ctx,&user_param)){
 		fprintf(stderr, "Couldn't allocate context\n");
-		goto free_mem;
-	}
-
-	/* Negotiate parameters. */
-	if (negotiate_params(&ctx, &user_comm, &user_param)) {
-		fprintf(stderr, " Failed to negotiate parameters\n");
-		dealloc_ctx(&ctx, &user_param);
 		goto free_mem;
 	}
 

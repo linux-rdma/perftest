@@ -37,11 +37,8 @@
  */
 #include "rocm_memory.h"
 #include "rocm_validation.h"
-#include <hip/hip_runtime_api.h>
-
-#ifdef HAVE_ROCM_KERNELS
 #include "rocm_kernels.h"
-#endif
+#include <hip/hip_runtime_api.h>
 
 #define RVLOG(fmt, ...) \
 	do { if (g_rv.debug) \
@@ -68,7 +65,7 @@ static struct {
 } g_rv;
 
 int rocm_validation_init(struct memory_ctx *ctx,
-			 const struct validation_config *cfg)
+			 const struct rocm_validation_config *cfg)
 {
 	if (!ctx || !cfg || !cfg->buffer_base)
 		return -1;
@@ -210,7 +207,7 @@ int rocm_validation_start(struct memory_ctx *ctx)
 	return 0;
 }
 
-static int rocm_validation_stop_staged(struct data_validation_result *result)
+static int rocm_validation_stop_staged(struct rocm_validation_result *result)
 {
 	uint8_t *host_copy;
 
@@ -297,7 +294,7 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 			if (marker == 0)
 				continue;
 
-			uint8_t want = validation_cycle_to_pattern(marker - 1);
+			uint8_t want = rocm_validation_cycle_to_pattern(marker - 1);
 			const uint8_t *base = slots +
 				(q * slots_per_qp + (uint64_t)c * g_rv.ops_per_chunk) *
 				g_rv.payload_size;
@@ -333,13 +330,13 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 				 * compare against and the STALE branch cannot
 				 * apply.
 				 */
-				enum validation_mismatch_type kind =
-					classify_validation_mismatch(off, chunk_bytes,
-								     g_rv.payload_size,
-								     want, base[off],
-								     0, fwd, fwd_valid);
+				enum rocm_validation_mismatch_type kind =
+					rocm_classify_validation_mismatch(off, chunk_bytes,
+									  g_rv.payload_size,
+									  want, base[off],
+									  0, fwd, fwd_valid);
 
-				if (kind == VALIDATION_MISMATCH_REAL) {
+				if (kind == ROCM_VALIDATION_MISMATCH_REAL) {
 					errors++;
 					if (!first_error_recorded) {
 						result->error_qp_id = q;
@@ -374,11 +371,12 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 		}
 	}
 
+	result->used_staged_fallback = 1;
 	result->race_overwrites = races;
 	result->bytes_validated = checked_bytes;
 	result->chunks_validated = checked_chunks;
 	result->errors_found = errors;
-	result->passed = (errors == 0 && checked_chunks > 0) ? 1 : 0;
+	result->passed = (errors == 0 && checked_chunks > 0 && checked_bytes > 0) ? 1 : 0;
 
 	if (checked_chunks == 0)
 		fprintf(stderr, VALIDATION_LOG_PREFIX
@@ -413,7 +411,7 @@ void rocm_validation_destroy(struct memory_ctx *ctx)
  * struct. The counter set is the CUDA plugin's, so the fields line up one
  * for one with what the CUDA backend reports.
  */
-static int rocm_validation_stop_persistent(struct data_validation_result *result)
+static int rocm_validation_stop_persistent(struct rocm_validation_result *result)
 {
 	uint64_t chunks = 0, bytes = 0, errors = 0;
 	uint64_t scanned = 0, hit = 0, skipped = 0;
@@ -443,7 +441,8 @@ static int rocm_validation_stop_persistent(struct data_validation_result *result
 	result->dma_stale_retries = retries;
 	result->queue_full_drops = qfull;
 	result->stale_work_skips = stale;
-	result->passed = (errors == 0 && chunks > 0) ? 1 : 0;
+	result->used_staged_fallback = 0;
+	result->passed = (errors == 0 && chunks > 0 && bytes > 0) ? 1 : 0;
 
 	if (errors)
 		rocm_kernel_validation_get_error(&result->error_qp_id,
@@ -479,7 +478,7 @@ static int rocm_validation_stop_persistent(struct data_validation_result *result
 #endif /* HAVE_ROCM_KERNELS */
 
 int rocm_validation_stop(struct memory_ctx *ctx,
-			 struct data_validation_result *result)
+			 struct rocm_validation_result *result)
 {
 	(void)ctx;
 

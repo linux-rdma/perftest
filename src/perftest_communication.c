@@ -1013,13 +1013,13 @@ int set_up_connection(struct pingpong_context *ctx,
 			my_dest[i].vaddr = buf_to_mr_addr(ctx, i, ctx->buf[i]) + BUFF_SIZE(ctx->size,ctx->cycle_buffer);
 		else if (validation_is_async(user_param->data_validation)) {
 			if (user_param->verb == READ) {
-			/* READ: Publish Pattern Buffers address (offset 0).
-				* Peer will RDMA READ from here. */
+				/* READ: Publish the source sequence (offset 0).
+				 * Peer will RDMA READ from here. */
 				my_dest[i].vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]);
 			} else {
 				/* WRITE: Publish recv_slots address (64-byte aligned).
-					* Peer will RDMA WRITE to here. */
-				my_dest[i].vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->recv_slots_offset + i * (user_param->validation_chunks_per_qp*user_param->validation_chunk_size*ctx->payload_size);
+				 * Peer will RDMA WRITE to here. */
+				my_dest[i].vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->recv_slots_offset + i * user_param->dv_geom.qp_ring_bytes;
 			}
 			/* Publish tail_markers address (64-byte aligned) for both READ and WRITE */
 			my_dest[i].tail_markers_vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->tail_markers_offset;

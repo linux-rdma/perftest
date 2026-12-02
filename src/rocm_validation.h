@@ -43,11 +43,49 @@
 extern "C" {
 #endif
 
+/*
+ * Private three-pattern configuration and result types for ROCm validation.
+ * Kept separate from struct validation_config and struct data_validation_result
+ * so CUDA plugin ABI 2 and sliding-window v3 types are not modified.
+ */
+struct rocm_validation_config {
+	void *buffer_base;
+	uint64_t buffer_size;
+	uint64_t markers_offset;
+	uint64_t recv_slots_offset;
+	uint64_t payload_size;
+	uint32_t ops_per_chunk;
+	uint32_t num_qps;
+	uint32_t chunks_per_qp;
+	int validation_mode;
+	int debug_enabled;
+};
+
+struct rocm_validation_result {
+	int passed;
+	int used_staged_fallback;
+	uint64_t bytes_validated;
+	uint64_t chunks_validated;
+	uint64_t errors_found;
+	uint32_t error_qp_id;
+	uint32_t error_chunk_id;
+	uint64_t error_byte_offset;
+	uint8_t error_expected;
+	uint8_t error_actual;
+	uint64_t markers_scanned;
+	uint64_t markers_hit;
+	uint64_t skipped_steps;
+	uint64_t race_overwrites;
+	uint64_t dma_stale_retries;
+	uint64_t queue_full_drops;
+	uint64_t stale_work_skips;
+};
+
 int rocm_validation_init(struct memory_ctx *ctx,
-			 const struct validation_config *cfg);
+			 const struct rocm_validation_config *cfg);
 int rocm_validation_start(struct memory_ctx *ctx);
 int rocm_validation_stop(struct memory_ctx *ctx,
-			 struct data_validation_result *result);
+			 struct rocm_validation_result *result);
 void rocm_validation_destroy(struct memory_ctx *ctx);
 
 #ifdef __cplusplus
