@@ -107,6 +107,7 @@ int rocm_memory_init(struct memory_ctx *ctx) {
 int rocm_memory_destroy(struct memory_ctx *ctx) {
 	struct rocm_memory_ctx *rocm_ctx = container_of(ctx, struct rocm_memory_ctx, base);
 
+	rocm_validation_destroy(ctx);
 	free(rocm_ctx);
 	return SUCCESS;
 }
@@ -224,6 +225,13 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 }
 
 int rocm_memory_free_buffer(struct memory_ctx *ctx, int dmabuf_fd, void *addr, uint64_t size) {
+	/*
+	 * destroy_ctx() frees the buffers before it destroys the memory
+	 * context, so stopping the validation kernel there would be too late:
+	 * it has to be gone before the memory it reads is.
+	 */
+	rocm_validation_destroy(ctx);
+
 	printf("deallocating GPU buffer %p\n", addr);
 	hipFree(addr);
 	return SUCCESS;

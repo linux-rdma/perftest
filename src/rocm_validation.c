@@ -369,9 +369,18 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 	return 0;
 }
 
+/*
+ * Safe to call more than once, and before init: the memory backend calls it
+ * on every teardown path so that the kernel is never left polling a buffer
+ * that is about to be freed.
+ */
 void rocm_validation_destroy(struct memory_ctx *ctx)
 {
 	(void)ctx;
+#ifdef HAVE_ROCM_KERNELS
+	if (g_rv.persist)
+		rocm_kernel_validation_destroy();
+#endif
 	free(g_rv.host_copy);
 	memset(&g_rv, 0, sizeof(g_rv));
 }
