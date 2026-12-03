@@ -326,6 +326,9 @@ AC_ARG_WITH([rocm],
                       LDFLAGS="-L$with_rocm/lib64 -Wl,-rpath=$with_rocm/lib64 -L$with_rocm/lib -Wl,-rpath=$with_rocm/lib -lamdhip64 -lhsa-runtime64 $LDFLAGS"])
             ])
 
+rocm_kernels=no
+ROCM_OFFLOAD_ARCH=
+
 AS_IF([test "x$enable_rocm" = xyes], [
        AC_DEFINE([__HIP_PLATFORM_AMD__], [1], [Enable ROCm])
        AC_CHECK_HEADERS([hip/hip_runtime_api.h], [],
@@ -338,7 +341,12 @@ AS_IF([test "x$enable_rocm" = xyes], [
        dnl HIP validation kernels are optional: without hipcc the ROCm
        dnl validator falls back to staging the buffer through host memory,
        dnl which is slower but needs no device compiler.
-       AC_CHECK_TOOL([HIPCC], [hipcc], [no])
+       dnl --with-rocm names an installation whose tools need not be on
+       dnl PATH, so look in its bin directory first.
+       AS_CASE([$with_rocm],
+               [yes|no|''], [rocm_tool_path="$PATH"],
+               [rocm_tool_path="$with_rocm/bin$PATH_SEPARATOR$PATH"])
+       AC_PATH_TOOL([HIPCC], [hipcc], [no], [$rocm_tool_path])
        dnl Which GPU the kernels are compiled for. hipcc's default target is
        dnl whatever the *build* host reports, which is wrong whenever perftest
        dnl is cross-built or built in a VM for an emulated device -- the
@@ -346,23 +354,30 @@ AS_IF([test "x$enable_rocm" = xyes], [
        dnl clean build. Ask the runtime, and let a caller override.
        AC_ARG_WITH([rocm-arch],
                    [AS_HELP_STRING([--with-rocm-arch=ARCH],
-                                   [GPU arch for HIP kernels (default: ask rocm_agent_enumerator)])],
-                   [ROCM_OFFLOAD_ARCH="$withval"],
-                   [ROCM_OFFLOAD_ARCH=`rocm_agent_enumerator 2>/dev/null | grep -v '^gfx000$' | head -1`])
-       AS_IF([test "x$ROCM_OFFLOAD_ARCH" = "x"],
+                                   [GPU arch for HIP kernels (default: ask rocm_agent_enumerator; --without-rocm-arch leaves it to hipcc)])],
+                   [],
+                   [with_rocm_arch=yes])
+       AS_CASE([$with_rocm_arch],
+               [no], [],
+               [yes], [AC_PATH_PROG([ROCM_AGENT_ENUMERATOR], [rocm_agent_enumerator], [], [$rocm_tool_path])
+                       AS_IF([test "x$ROCM_AGENT_ENUMERATOR" != "x"],
+                             [ROCM_OFFLOAD_ARCH=`"$ROCM_AGENT_ENUMERATOR" 2>/dev/null | grep -v '^gfx000$' | head -1`])],
+               [ROCM_OFFLOAD_ARCH="$with_rocm_arch"])
+       AS_IF([test "x$with_rocm_arch" = "xno"],
+             [AC_MSG_NOTICE([HIP kernels will use hipcc's default target])],
+             [test "x$ROCM_OFFLOAD_ARCH" = "x"],
              [AC_MSG_WARN([no GPU arch detected; HIP kernels will use hipcc's default])],
              [AC_MSG_NOTICE([HIP kernels target $ROCM_OFFLOAD_ARCH])])
        AC_SUBST([ROCM_OFFLOAD_ARCH])
        AS_IF([test "x$HIPCC" != "xno"],
              [AC_DEFINE([HAVE_ROCM_KERNELS], [1], [HIP validation kernels])
               rocm_kernels=yes],
-             [AC_MSG_WARN([hipcc not found; ROCm validation will stage through host memory])
-              rocm_kernels=no])
+             [AC_MSG_WARN([hipcc not found; ROCm validation will stage through host memory])])
        ])
 
 AM_CONDITIONAL([ROCM], [test x$enable_rocm = xyes])
-AM_CONDITIONAL([ROCM_KERNELS], [test x$rocm_kernels = xyes])
-AM_CONDITIONAL([ROCM_ARCH_SET], [test x$ROCM_OFFLOAD_ARCH != x])
+AM_CONDITIONAL([ROCM_KERNELS], [test "x$rocm_kernels" = "xyes"])
+AM_CONDITIONAL([ROCM_ARCH_SET], [test "x$ROCM_OFFLOAD_ARCH" != "x"])
 
 AS_IF([test "x$enable_rocm_dmabuf" = xyes], [
        AS_IF([test "x$HAVE_REG_DMABUF_MR" = "xno"],
