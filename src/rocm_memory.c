@@ -215,6 +215,7 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 				"ROCm could not export this allocation as a dma_buf. "
 				"The kernel may predate AMDKFD_IOC_EXPORT_DMABUF, or "
 				"amdgpu may not be the exporter for this device.\n");
+			rocm_free(rocm_ctx, d_A);
 			return FAILURE;
 		}
 
