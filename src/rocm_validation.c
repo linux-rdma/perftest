@@ -52,8 +52,7 @@ static struct {
 	int initialized;
 	int debug;
 	void *device_base;      /* start of the validation region in device memory */
-	uint8_t *host_copy;     /* staging buffer, device_span bytes */
-	uint64_t device_span;   /* bytes copied back at stop */
+	uint64_t device_span;   /* bytes the staged path copies back at stop */
 	uint64_t markers_offset;
 	uint64_t recv_slots_offset;
 	uint64_t payload_size;
@@ -127,14 +126,6 @@ int rocm_validation_init(struct memory_ctx *ctx,
 			"(markers end %llu, slots end %llu, buffer %llu)\n",
 			(unsigned long long)markers_end,
 			(unsigned long long)slots_end,
-			(unsigned long long)g_rv.device_span);
-		return -1;
-	}
-
-	g_rv.host_copy = malloc(g_rv.device_span);
-	if (!g_rv.host_copy) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX
-			" rocm: cannot allocate %llu-byte staging buffer\n",
 			(unsigned long long)g_rv.device_span);
 		return -1;
 	}
@@ -219,6 +210,7 @@ int rocm_validation_start(struct memory_ctx *ctx)
 
 static int rocm_validation_stop_staged(struct data_validation_result *result)
 {
+	uint8_t *host_copy;
 
 	if (!g_rv.initialized || !result)
 		return -1;
@@ -232,11 +224,24 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 		return -1;
 	}
 
-	err = hipMemcpy(g_rv.host_copy, g_rv.device_base,
+	/*
+	 * Allocated here rather than at init: the copy is as large as the
+	 * whole ring, and a run the live kernel validates never needs it.
+	 */
+	host_copy = malloc(g_rv.device_span);
+	if (!host_copy) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" rocm: cannot allocate %llu-byte staging buffer\n",
+			(unsigned long long)g_rv.device_span);
+		return -1;
+	}
+
+	err = hipMemcpy(host_copy, g_rv.device_base,
 			g_rv.device_span, hipMemcpyDeviceToHost);
 	if (err != hipSuccess) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: hipMemcpy(DeviceToHost) failed: %d\n", err);
+		free(host_copy);
 		return -1;
 	}
 
@@ -253,15 +258,15 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 			uint64_t off = g_rv.recv_slots_offset + i * 4096;
 			if (off >= g_rv.device_span)
 				break;
-			g_rv.host_copy[off] ^= 0xFF;
+			host_copy[off] ^= 0xFF;
 		}
 		RVLOG("fault injection: flipped %llu byte(s)",
 		      (unsigned long long)n);
 	}
 
 	const uint64_t *markers =
-		(const uint64_t *)(g_rv.host_copy + g_rv.markers_offset);
-	const uint8_t *slots = g_rv.host_copy + g_rv.recv_slots_offset;
+		(const uint64_t *)(host_copy + g_rv.markers_offset);
+	const uint8_t *slots = host_copy + g_rv.recv_slots_offset;
 	const uint64_t chunk_bytes =
 		(uint64_t)g_rv.ops_per_chunk * g_rv.payload_size;
 	const uint64_t slots_per_qp =
@@ -374,6 +379,7 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 	      (unsigned long long)checked_chunks,
 	      (unsigned long long)checked_bytes,
 	      (unsigned long long)errors, result->passed);
+	free(host_copy);
 	return 0;
 }
 
@@ -389,7 +395,6 @@ void rocm_validation_destroy(struct memory_ctx *ctx)
 	if (g_rv.persist)
 		rocm_kernel_validation_destroy();
 #endif
-	free(g_rv.host_copy);
 	memset(&g_rv, 0, sizeof(g_rv));
 }
 
