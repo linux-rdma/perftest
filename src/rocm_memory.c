@@ -30,6 +30,7 @@ struct rocm_memory_ctx {
 	struct memory_ctx base;
 	int device_id;
 	bool use_dmabuf;
+	bool host_alloc;	/* buffers came from hipHostMalloc() */
 };
 
 
@@ -148,8 +149,19 @@ static void *rocm_memory_copy_buffer_to_buffer(void *dest, const void *src,
 	return dest;
 }
 
+/* hipHostMalloc() and hipMalloc() memory are not freed the same way. */
+static void rocm_free(struct rocm_memory_ctx *rocm_ctx, void *addr)
+{
+	hipError_t error = rocm_ctx->host_alloc ? hipHostFree(addr) : hipFree(addr);
+
+	if (error != hipSuccess)
+		printf("%s error=%d\n",
+		       rocm_ctx->host_alloc ? "hipHostFree" : "hipFree", error);
+}
+
 int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t size, int *dmabuf_fd,
 				uint64_t *dmabuf_offset, void **addr, bool *can_init) {
+	struct rocm_memory_ctx *rocm_ctx = container_of(ctx, struct rocm_memory_ctx, base);
 	void *d_A;
 	hipError_t error;
 	size_t buf_size = (size + ACCEL_PAGE_SIZE - 1) & ~(ACCEL_PAGE_SIZE - 1);
@@ -168,6 +180,7 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 			printf("hipHostMalloc error=%d\n", error);
 			return FAILURE;
 		}
+		rocm_ctx->host_alloc = true;
 		printf("PERFTEST_ROCM_HOST_ALLOC: host-mapped GPU buffer\n");
 	} else {
 		error = hipMalloc(&d_A, buf_size);
@@ -178,8 +191,6 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 	}
 
 #ifdef HAVE_ROCM_DMABUF
-	struct rocm_memory_ctx *rocm_ctx = container_of(ctx, struct rocm_memory_ctx, base);
-
 	if (rocm_ctx->use_dmabuf) {
 		hipDeviceptr_t aligned_ptr;
 		const size_t host_page_size = sysconf(_SC_PAGESIZE);
@@ -233,7 +244,7 @@ int rocm_memory_free_buffer(struct memory_ctx *ctx, int dmabuf_fd, void *addr, u
 	rocm_validation_destroy(ctx);
 
 	printf("deallocating GPU buffer %p\n", addr);
-	hipFree(addr);
+	rocm_free(container_of(ctx, struct rocm_memory_ctx, base), addr);
 	return SUCCESS;
 }
 
@@ -266,6 +277,7 @@ struct memory_ctx *rocm_memory_create(struct perftest_parameters *params) {
 	ctx->base.validation_destroy = rocm_validation_destroy;
 	ctx->device_id = params->rocm_device_id;
 	ctx->use_dmabuf = params->use_rocm_dmabuf;
+	ctx->host_alloc = false;
 
 	return &ctx->base;
 }
