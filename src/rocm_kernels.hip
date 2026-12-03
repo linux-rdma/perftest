@@ -122,6 +122,8 @@ extern "C" const char* rocm_kernel_validation_strerror(int err)
 			return "Device synchronization failed";
 		case ROCM_VALIDATION_ERR_NOT_RUNNING:
 			return "Kernel not running";
+		case ROCM_VALIDATION_ERR_GEOMETRY:
+			return "Invalid block or thread count";
 		default:
 			return "Unknown error";
 	}
@@ -821,6 +823,39 @@ extern "C" int rocm_kernel_validation_start(void *params, int num_blocks, int th
 		fprintf(stderr, VALIDATION_LOG_PREFIX " Error setting GPU device: %s\n",
 		        hipGetErrorString(err));
 		return -1;
+	}
+
+	/*
+	 * The defaults always satisfy these; they exist for the overrides.
+	 *
+	 * Block 0 is the monitor, so fewer than two blocks launches no
+	 * validator and the run would pass having checked nothing. And the
+	 * validator reduces its error record across a wavefront with
+	 * __shfl_xor, which reads 0 from a lane that is not running: a
+	 * partial wavefront makes offset 0, actual 0x00 win the "first
+	 * error" minimum over whatever the real mismatch was.
+	 */
+	hipDeviceProp_t prop;
+
+	err = hipGetDeviceProperties(&prop, g_ctx.device_id);
+	if (err != hipSuccess) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX " Error reading GPU properties: %s\n",
+		        hipGetErrorString(err));
+		return -1;
+	}
+	if (blocks < 2) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" Error: %d block(s) requested; need the monitor plus at least one validator\n",
+			blocks);
+		return ROCM_VALIDATION_ERR_GEOMETRY;
+	}
+	if (threads < prop.warpSize || threads % prop.warpSize != 0 ||
+	    threads > prop.maxThreadsPerBlock) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" Error: %d threads per block requested; need a multiple of the"
+			" wavefront size (%d), at most %d\n",
+			threads, prop.warpSize, prop.maxThreadsPerBlock);
+		return ROCM_VALIDATION_ERR_GEOMETRY;
 	}
 
 	if (reset_validation_state() != ROCM_VALIDATION_OK)

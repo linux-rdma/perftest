@@ -199,6 +199,14 @@ int rocm_validation_start(struct memory_ctx *ctx)
 				return 0;
 			}
 			rocm_kernel_validation_destroy();
+			/*
+			 * A geometry the caller asked for and cannot have
+			 * is a usage error, not a device that cannot run
+			 * the kernel. Falling back would quietly run a
+			 * different check from the one requested.
+			 */
+			if (rc == ROCM_VALIDATION_ERR_GEOMETRY)
+				return -1;
 		}
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: live validation unavailable (%s), falling back\n",
