@@ -55,6 +55,7 @@ static struct {
 	uint64_t device_span;   /* bytes the staged path copies back at stop */
 	uint64_t markers_offset;
 	uint64_t recv_slots_offset;
+	uint64_t slots_bytes;   /* size of the recv_slots region */
 	uint64_t payload_size;
 	uint32_t ops_per_chunk;
 	uint32_t num_qps;
@@ -118,6 +119,7 @@ int rocm_validation_init(struct memory_ctx *ctx,
 	slots_end = cfg->recv_slots_offset + slots_bytes;
 
 	g_rv.device_span = cfg->buffer_size;
+	g_rv.slots_bytes = slots_bytes;
 
 	if (markers_end < cfg->markers_offset || slots_end < cfg->recv_slots_offset ||
 	    markers_end > g_rv.device_span || slots_end > g_rv.device_span) {
@@ -250,18 +252,25 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 	 * only ever passes is indistinguishable from one that does not look.
 	 * PERFTEST_ROCM_VALIDATION_FAULT=<n> flips n bytes in the staged copy
 	 * -- never in device memory -- before the comparison runs.
+	 *
+	 * The flips stay inside recv_slots. In READ mode the markers follow
+	 * that region, and corrupting a marker changes which pattern a chunk
+	 * is expected to hold rather than the payload being checked.
 	 */
 	const char *fault = getenv("PERFTEST_ROCM_VALIDATION_FAULT");
 	if (fault) {
 		uint64_t n = strtoull(fault, NULL, 0);
-		for (uint64_t i = 0; i < n && i < g_rv.device_span; i++) {
-			uint64_t off = g_rv.recv_slots_offset + i * 4096;
-			if (off >= g_rv.device_span)
+		uint64_t flipped = 0;
+
+		for (; flipped < n; flipped++) {
+			uint64_t rel = flipped * 4096;
+
+			if (rel >= g_rv.slots_bytes)
 				break;
-			host_copy[off] ^= 0xFF;
+			host_copy[g_rv.recv_slots_offset + rel] ^= 0xFF;
 		}
 		RVLOG("fault injection: flipped %llu byte(s)",
-		      (unsigned long long)n);
+		      (unsigned long long)flipped);
 	}
 
 	const uint64_t *markers =
