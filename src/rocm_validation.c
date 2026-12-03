@@ -158,7 +158,7 @@ int rocm_validation_start(struct memory_ctx *ctx)
 	const char *mode = getenv("PERFTEST_ROCM_VALIDATION");
 
 	if ((!mode || !strcmp(mode, "persistent")) &&
-	    !getenv("PERFTEST_ROCM_VALIDATION_STAGED") &&
+	    !rocm_env_enabled("PERFTEST_ROCM_VALIDATION_STAGED") &&
 	    rocm_kernels_available()) {
 		int rc = rocm_kernel_validation_init(g_rv.device_base,
 						     g_rv.markers_offset,

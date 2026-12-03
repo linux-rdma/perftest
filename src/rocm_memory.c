@@ -173,7 +173,7 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 	 * Opt in with PERFTEST_ROCM_HOST_ALLOC=1. Note this measures host memory
 	 * rather than VRAM, so it diagnoses reachability, it does not benchmark
 	 * peer-to-peer. */
-	if (getenv("PERFTEST_ROCM_HOST_ALLOC") != NULL) {
+	if (rocm_env_enabled("PERFTEST_ROCM_HOST_ALLOC")) {
 		error = hipHostMalloc(&d_A, buf_size,
 				      hipHostMallocMapped | hipHostMallocPortable);
 		if (error != hipSuccess) {
