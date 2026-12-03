@@ -37,7 +37,6 @@
  */
 #include "rocm_memory.h"
 #include "rocm_validation.h"
-#include "cuda_validation.h"   /* VALIDATION_OK and the shared structures */
 #include <hip/hip_runtime_api.h>
 
 #ifdef HAVE_ROCM_KERNELS
@@ -182,7 +181,7 @@ int rocm_validation_start(struct memory_ctx *ctx)
 						     g_rv.validation_mode,
 						     g_rv.device_id,
 						     g_rv.debug);
-		if (rc == VALIDATION_OK) {
+		if (rc == ROCM_VALIDATION_OK) {
 			/*
 			 * Defaults (0) reproduce the CUDA geometry. A device
 			 * that cannot retire 33 blocks x 1024 spinning
@@ -195,7 +194,7 @@ int rocm_validation_start(struct memory_ctx *ctx)
 			rc = rocm_kernel_validation_start(NULL,
 							  b ? atoi(b) : 0,
 							  t ? atoi(t) : 0);
-			if (rc == VALIDATION_OK) {
+			if (rc == ROCM_VALIDATION_OK) {
 				g_rv.persist = (void *)1;
 				printf(VALIDATION_LOG_PREFIX
 				       " rocm: live GPU validation\n");
@@ -387,7 +386,7 @@ static int rocm_validation_stop_persistent(struct data_validation_result *result
 
 	rc = rocm_kernel_validation_stop();
 	g_rv.persist = NULL;
-	if (rc != VALIDATION_OK) {
+	if (rc != ROCM_VALIDATION_OK) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX " rocm: stop failed: %s\n",
 			rocm_kernel_validation_strerror(rc));
 		rocm_kernel_validation_destroy();

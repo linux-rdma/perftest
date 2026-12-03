@@ -21,6 +21,118 @@
 extern "C" {
 #endif
 
+/*
+ * Everything below is owned by the ROCm kernel. It started as a copy of the
+ * definitions in cuda_validation.h and is kept separate on purpose: the two
+ * kernels are built and versioned independently, and neither should have to
+ * move because the other one did.
+ */
+
+enum RocmValidationError {
+	ROCM_VALIDATION_OK = 0,
+	ROCM_VALIDATION_ERR_NULL_PARAM,
+	ROCM_VALIDATION_ERR_DEVICE,
+	ROCM_VALIDATION_ERR_ALLOC_QUEUE,
+	ROCM_VALIDATION_ERR_ALLOC_QP_STATE,
+	ROCM_VALIDATION_ERR_ALLOC_ERROR_INFO,
+	ROCM_VALIDATION_ERR_ALLOC_STATS,
+	ROCM_VALIDATION_ERR_ALLOC_FLAGS,
+	ROCM_VALIDATION_ERR_MEMSET,
+	ROCM_VALIDATION_ERR_ALREADY_RUNNING,
+	ROCM_VALIDATION_ERR_INIT_FAILED,
+	ROCM_VALIDATION_ERR_LAUNCH,
+	ROCM_VALIDATION_ERR_SYNC,
+	ROCM_VALIDATION_ERR_NOT_RUNNING
+};
+
+#define ROCM_VALIDATION_QUEUE_SIZE           1048576   /* must be a power of 2 */
+#define ROCM_VALIDATION_THREADS_PER_BLOCK    1024
+#define ROCM_VALIDATION_MAX_VALIDATOR_BLOCKS 128
+
+/* Work item passed from the monitor block to the validator blocks. */
+struct RocmValidationWorkItem {
+	uint64_t marker_epoch;     /* diagnostic; expected_pattern is authoritative */
+	uint32_t qp_id;
+	uint16_t chunk_id;
+	uint8_t  expected_pattern;
+	uint8_t  valid;            /* 1 once the item is published */
+};
+
+/*
+ * Lock-free ring: the monitor pushes, validators pop. head and tail sit on
+ * separate 128-byte lines to avoid false sharing.
+ */
+struct RocmValidationWorkQueue {
+	struct RocmValidationWorkItem items[ROCM_VALIDATION_QUEUE_SIZE];
+	volatile uint32_t head;
+	uint8_t  head_padding[124];
+	volatile uint32_t tail;
+	uint8_t  tail_padding[124];
+};
+
+/* Debug counter only; correctness derives patterns from marker epochs. */
+struct RocmQpValidationState {
+	uint32_t chunks_validated;
+	uint32_t padding;
+};
+
+struct RocmValidationErrorInfo {
+	uint32_t qp_id;
+	uint32_t chunk_id;
+	uint64_t byte_offset;      /* within the chunk */
+	uint8_t  expected;
+	uint8_t  actual;
+	uint8_t  padding[6];
+};
+
+struct RocmValidationStats {
+	uint64_t chunks_validated;
+	uint64_t bytes_validated;
+	uint64_t errors_found;
+	uint64_t monitor_detections;
+	uint64_t markers_scanned;
+	uint64_t markers_hit;
+	uint64_t skipped_steps;     /* marker jumps > 1 */
+	uint64_t queue_full_drops;  /* push failures, retried later */
+	uint64_t stale_work_skips;  /* queued epochs superseded before validation */
+	uint64_t race_overwrites;   /* DMA overwrites caught by the epoch guard */
+	uint64_t dma_stale_retries; /* tail mismatches resolved by a re-read */
+};
+
+struct RocmValidationParams {
+	uint64_t tail_markers_addr;
+	uint64_t recv_slots_addr;
+	uint64_t patterns_addr;
+	uint64_t payload_size;
+	uint32_t tx_depth;
+	uint32_t num_qps;
+	uint32_t num_validator_blocks;
+	uint32_t padding;
+};
+
+/* Host-side context; the d_ members are device pointers. */
+struct RocmValidationContext {
+	volatile uint64_t *d_tail_markers;      /* [num_qps * chunks_per_qp] */
+	uint64_t *d_marker_last_seen;           /* [num_qps * chunks_per_qp] */
+	struct RocmValidationWorkQueue *d_work_queue;
+	struct RocmQpValidationState *d_qp_state; /* [num_qps] */
+	struct RocmValidationErrorInfo *d_error_info;
+	struct RocmValidationStats *d_stats;
+	volatile uint32_t *d_validation_failed;
+	volatile uint32_t *d_should_stop;
+
+	struct RocmValidationErrorInfo h_error_info;
+	struct RocmValidationStats h_stats;
+
+	struct RocmValidationParams params;
+
+	int kernel_running;
+	int num_blocks;          /* 1 monitor + N validators */
+	int device_id;
+	int debug_enabled;
+	uint32_t chunks_per_qp;
+};
+
 const char *rocm_kernel_validation_strerror(int err);
 
 int rocm_kernel_validation_init(void *buffer_base,

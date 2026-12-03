@@ -74,7 +74,7 @@ ROCM_HIPCC_FLAGS = -DHAVE_CONFIG_H $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) \
 src/rocm_kernels.hip: ;
 
 src/rocm_kernels.hip.o: src/rocm_kernels.hip src/rocm_kernels.h \
-		src/cuda_validation.h
+		src/validation_common.h
 	$(HIPCC) $(ROCM_HIPCC_FLAGS) -o $@ -c $<
 
 ROCM_KERNEL_OBJ = src/rocm_kernels.hip.o

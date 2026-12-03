@@ -5,10 +5,11 @@
  * HIP validation kernels for perftest ROCm memory.
  *
  * A port of src/cuda_kernels.cu, kept deliberately close to it: same
- * monitor/validator split, same lock-free work queue, same shared structures
- * from cuda_validation.h, same exported entry points (prefixed rocm_ because
- * these are linked into libperftest.a rather than dlopen'd from a plugin
- * .so, and must not collide when both backends are enabled).
+ * monitor/validator split, same lock-free work queue, same exported entry
+ * points (prefixed rocm_ because these are linked into libperftest.a rather
+ * than dlopen'd from a plugin .so, and must not collide when both backends
+ * are enabled). The kernel's types and error codes are its own, declared in
+ * rocm_kernels.h, so the CUDA plugin's ABI can change without touching this.
  *
  * Divergences from the CUDA original are only where CUDA semantics do not
  * exist on AMD, and each is marked PORT: below. The important one is warp
@@ -21,7 +22,8 @@
 #include <string.h>
 #include <hip/hip_runtime.h>
 
-#include "cuda_validation.h"
+#include "validation_common.h"
+#include "rocm_kernels.h"
 
 /*
  * PORT: HIP's warp intrinsics take no mask operand -- an AMD wavefront is
@@ -84,7 +86,7 @@
 	} while (0)
 
 /* --- Global validation context (single instance, avoids dlsym ABI issues) --- */
-static struct ValidationContext g_ctx;
+static struct RocmValidationContext g_ctx;
 static int g_initialized = 0;
 
 /* --- Error Handling --- */
@@ -92,33 +94,33 @@ static int g_initialized = 0;
 extern "C" const char* rocm_kernel_validation_strerror(int err)
 {
 	switch (err) {
-		case VALIDATION_OK:
+		case ROCM_VALIDATION_OK:
 			return "Success";
-		case VALIDATION_ERR_NULL_PARAM:
+		case ROCM_VALIDATION_ERR_NULL_PARAM:
 			return "NULL parameter passed";
-		case VALIDATION_ERR_CUDA_DEVICE:
+		case ROCM_VALIDATION_ERR_DEVICE:
 			return "Failed to set GPU device";
-		case VALIDATION_ERR_ALLOC_QUEUE:
+		case ROCM_VALIDATION_ERR_ALLOC_QUEUE:
 			return "Failed to allocate work queue";
-		case VALIDATION_ERR_ALLOC_QP_STATE:
+		case ROCM_VALIDATION_ERR_ALLOC_QP_STATE:
 			return "Failed to allocate QP state";
-		case VALIDATION_ERR_ALLOC_ERROR_INFO:
+		case ROCM_VALIDATION_ERR_ALLOC_ERROR_INFO:
 			return "Failed to allocate error info";
-		case VALIDATION_ERR_ALLOC_STATS:
+		case ROCM_VALIDATION_ERR_ALLOC_STATS:
 			return "Failed to allocate stats";
-		case VALIDATION_ERR_ALLOC_FLAGS:
+		case ROCM_VALIDATION_ERR_ALLOC_FLAGS:
 			return "Failed to allocate control flags";
-		case VALIDATION_ERR_MEMSET:
+		case ROCM_VALIDATION_ERR_MEMSET:
 			return "Failed to zero memory";
-		case VALIDATION_ERR_ALREADY_RUNNING:
+		case ROCM_VALIDATION_ERR_ALREADY_RUNNING:
 			return "Kernel already running";
-		case VALIDATION_ERR_INIT_FAILED:
+		case ROCM_VALIDATION_ERR_INIT_FAILED:
 			return "Context initialization failed";
-		case VALIDATION_ERR_LAUNCH:
+		case ROCM_VALIDATION_ERR_LAUNCH:
 			return "Kernel launch failed";
-		case VALIDATION_ERR_SYNC:
+		case ROCM_VALIDATION_ERR_SYNC:
 			return "Device synchronization failed";
-		case VALIDATION_ERR_NOT_RUNNING:
+		case ROCM_VALIDATION_ERR_NOT_RUNNING:
 			return "Kernel not running";
 		default:
 			return "Unknown error";
@@ -128,7 +130,7 @@ extern "C" const char* rocm_kernel_validation_strerror(int err)
 /* --- Lock-free work queue (monitor threads produce, validator blocks consume) --- */
 
 /* Push a work item without advancing head on queue-full failure. */
-__device__ bool work_queue_push(struct ValidationWorkQueue *queue,
+__device__ bool work_queue_push(struct RocmValidationWorkQueue *queue,
                                 uint32_t qp_id,
                                 uint16_t chunk_id,
                                 uint8_t pattern,
@@ -140,7 +142,7 @@ __device__ bool work_queue_push(struct ValidationWorkQueue *queue,
 		uint32_t head = PORT_LOAD_AGENT(&queue->head);
 		uint32_t tail = PORT_LOAD_AGENT(&queue->tail);
 
-		if ((head - tail) >= VALIDATION_QUEUE_SIZE)
+		if ((head - tail) >= ROCM_VALIDATION_QUEUE_SIZE)
 			return false;
 
 		uint32_t claimed = atomicCAS((uint32_t*)&queue->head, head, head + 1);
@@ -150,7 +152,7 @@ __device__ bool work_queue_push(struct ValidationWorkQueue *queue,
 		}
 	}
 
-	uint32_t slot = my_slot_index & (VALIDATION_QUEUE_SIZE - 1);
+	uint32_t slot = my_slot_index & (ROCM_VALIDATION_QUEUE_SIZE - 1);
 
 	queue->items[slot].qp_id = qp_id;
 	queue->items[slot].marker_epoch = marker_epoch;
@@ -164,8 +166,8 @@ __device__ bool work_queue_push(struct ValidationWorkQueue *queue,
 }
 
 /* Non-blocking pop (returns false on empty or CAS contention). */
-__device__ bool work_queue_try_pop(struct ValidationWorkQueue *queue,
-                                   struct ValidationWorkItem *item_out,
+__device__ bool work_queue_try_pop(struct RocmValidationWorkQueue *queue,
+                                   struct RocmValidationWorkItem *item_out,
                                    volatile uint32_t *should_stop)
 {
 	uint32_t tail = PORT_LOAD_AGENT(&queue->tail);
@@ -182,7 +184,7 @@ __device__ bool work_queue_try_pop(struct ValidationWorkQueue *queue,
 		return false;
 	}
 
-	uint32_t slot = tail & (VALIDATION_QUEUE_SIZE - 1);
+	uint32_t slot = tail & (ROCM_VALIDATION_QUEUE_SIZE - 1);
 
 	/*
 	 * Spin until the producer marks the slot valid. The CAS above already
@@ -218,11 +220,11 @@ __device__ void monitor_scan_tails(
 	uint64_t *marker_last_seen,
 	uint32_t num_qps,
 	uint32_t chunks_per_qp,
-	struct QpValidationState *qp_state,
-	struct ValidationWorkQueue *work_queue,
+	struct RocmQpValidationState *qp_state,
+	struct RocmValidationWorkQueue *work_queue,
 	volatile uint32_t *validation_failed,
 	volatile uint32_t *should_stop,
-	struct ValidationStats *stats)
+	struct RocmValidationStats *stats)
 {
 	uint32_t tid = threadIdx.x;
 	uint32_t num_threads = blockDim.x;
@@ -374,15 +376,15 @@ __device__ void validator_process_work(
 	uint32_t tx_depth,
 	uint32_t num_qps,
 	uint32_t chunks_per_qp,
-	struct ValidationWorkQueue *work_queue,
+	struct RocmValidationWorkQueue *work_queue,
 	volatile uint32_t *validation_failed,
 	volatile uint32_t *should_stop,
-	struct ValidationErrorInfo *error_info,
-	struct ValidationStats *stats)
+	struct RocmValidationErrorInfo *error_info,
+	struct RocmValidationStats *stats)
 {
 	(void)num_qps;
 
-	__shared__ struct ValidationWorkItem work;
+	__shared__ struct RocmValidationWorkItem work;
 	__shared__ uint32_t total_errors;
 	__shared__ uint64_t first_error_offset;
 	__shared__ uint8_t first_error_actual;
@@ -586,13 +588,13 @@ __global__ void validation_kernel(
 	uint32_t tx_depth,
 	uint32_t num_qps,
 	uint32_t chunks_per_qp,
-	struct QpValidationState *qp_state,
-	struct ValidationWorkQueue *work_queue,
+	struct RocmQpValidationState *qp_state,
+	struct RocmValidationWorkQueue *work_queue,
 	uint64_t *marker_last_seen,
 	volatile uint32_t *validation_failed,
 	volatile uint32_t *should_stop,
-	struct ValidationErrorInfo *error_info,
-	struct ValidationStats *stats)
+	struct RocmValidationErrorInfo *error_info,
+	struct RocmValidationStats *stats)
 {
 	/* Block 0 is the monitor, blocks 1..N are validators */
 	if (blockIdx.x == 0) {
@@ -638,13 +640,13 @@ static void free_validation_allocations(void)
  * failed would leave a previous run's markers, stats or error record in place
  * and the validator would report them as this run's.
  *
- * Returns VALIDATION_OK or VALIDATION_ERR_MEMSET.
+ * Returns ROCM_VALIDATION_OK or ROCM_VALIDATION_ERR_MEMSET.
  */
 static int reset_validation_state(void)
 {
 	hipError_t err;
 
-	err = hipMemset(g_ctx.d_work_queue, 0, sizeof(struct ValidationWorkQueue));
+	err = hipMemset(g_ctx.d_work_queue, 0, sizeof(struct RocmValidationWorkQueue));
 	if (err == hipSuccess)
 		err = hipMemset(g_ctx.d_marker_last_seen, 0,
 				g_ctx.params.num_qps * g_ctx.chunks_per_qp *
@@ -652,32 +654,32 @@ static int reset_validation_state(void)
 	if (err == hipSuccess)
 		err = hipMemset(g_ctx.d_qp_state, 0,
 				g_ctx.params.num_qps *
-				sizeof(struct QpValidationState));
+				sizeof(struct RocmQpValidationState));
 	if (err == hipSuccess)
 		err = hipMemset(g_ctx.d_error_info, 0,
-				sizeof(struct ValidationErrorInfo));
+				sizeof(struct RocmValidationErrorInfo));
 	if (err == hipSuccess)
-		err = hipMemset(g_ctx.d_stats, 0, sizeof(struct ValidationStats));
+		err = hipMemset(g_ctx.d_stats, 0, sizeof(struct RocmValidationStats));
 
 	if (err != hipSuccess) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" Failed to zero validation state: %s\n",
 			hipGetErrorString(err));
-		return VALIDATION_ERR_MEMSET;
+		return ROCM_VALIDATION_ERR_MEMSET;
 	}
 
 	*(uint32_t*)g_ctx.d_validation_failed = 0;
 	*(uint32_t*)g_ctx.d_should_stop = 0;
-	memset(&g_ctx.h_error_info, 0, sizeof(struct ValidationErrorInfo));
-	memset(&g_ctx.h_stats, 0, sizeof(struct ValidationStats));
-	return VALIDATION_OK;
+	memset(&g_ctx.h_error_info, 0, sizeof(struct RocmValidationErrorInfo));
+	memset(&g_ctx.h_stats, 0, sizeof(struct RocmValidationStats));
+	return ROCM_VALIDATION_OK;
 }
 
 static int calculate_validator_blocks(uint32_t num_qps)
 {
 	int blocks = num_qps * 16;
 	if (blocks < 32) blocks = 32;
-	if (blocks > VALIDATION_MAX_VALIDATOR_BLOCKS) blocks = VALIDATION_MAX_VALIDATOR_BLOCKS;
+	if (blocks > ROCM_VALIDATION_MAX_VALIDATOR_BLOCKS) blocks = ROCM_VALIDATION_MAX_VALIDATOR_BLOCKS;
 	return blocks;
 }
 
@@ -691,24 +693,24 @@ extern "C" int rocm_kernel_validation_init(
 	uint32_t num_qps,
 	uint32_t chunks_per_qp,
 	int validation_mode,
-	int cuda_device_id,
+	int device_id,
 	int debug_enabled)
 {
 	hipError_t err;
 	(void)validation_mode;
 
 	if (buffer_base == NULL) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: %s\n", rocm_kernel_validation_strerror(VALIDATION_ERR_NULL_PARAM));
+		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: %s\n", rocm_kernel_validation_strerror(ROCM_VALIDATION_ERR_NULL_PARAM));
 		return -1;
 	}
 
-	err = hipSetDevice(cuda_device_id);
+	err = hipSetDevice(device_id);
 	if (err != hipSuccess) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX " Error setting GPU device %d: %s\n",
-		        cuda_device_id, hipGetErrorString(err));
+		        device_id, hipGetErrorString(err));
 		return -1;
 	}
-	if (debug_enabled) printf(VALIDATION_LOG_PREFIX " Using GPU device %d\n", cuda_device_id);
+	if (debug_enabled) printf(VALIDATION_LOG_PREFIX " Using GPU device %d\n", device_id);
 
 	if (chunks_per_qp == 0 || chunks_per_qp > VALIDATION_MAX_CHUNKS_PER_QP) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: chunks_per_qp=%u out of range [1, %d]\n",
@@ -717,7 +719,7 @@ extern "C" int rocm_kernel_validation_init(
 	}
 
 	memset(&g_ctx, 0, sizeof(g_ctx));
-	g_ctx.cuda_device_id = cuda_device_id;
+	g_ctx.device_id = device_id;
 	g_ctx.debug_enabled = debug_enabled;
 	g_ctx.chunks_per_qp = chunks_per_qp;
 
@@ -740,7 +742,7 @@ extern "C" int rocm_kernel_validation_init(
 
 	/* Allocate GPU memory — all pointers start as NULL (memset above),
 	 * so the goto-fail cleanup can safely free any partial allocations. */
-	err = hipMalloc((void**)&g_ctx.d_work_queue, sizeof(struct ValidationWorkQueue));
+	err = hipMalloc((void**)&g_ctx.d_work_queue, sizeof(struct RocmValidationWorkQueue));
 	if (err != hipSuccess) goto alloc_fail;
 
 	err = hipMalloc((void**)&g_ctx.d_marker_last_seen,
@@ -748,13 +750,13 @@ extern "C" int rocm_kernel_validation_init(
 	if (err != hipSuccess) goto alloc_fail;
 
 	err = hipMalloc((void**)&g_ctx.d_qp_state,
-			 num_qps * sizeof(struct QpValidationState));
+			 num_qps * sizeof(struct RocmQpValidationState));
 	if (err != hipSuccess) goto alloc_fail;
 
-	err = hipMallocManaged((void**)&g_ctx.d_error_info, sizeof(struct ValidationErrorInfo));
+	err = hipMallocManaged((void**)&g_ctx.d_error_info, sizeof(struct RocmValidationErrorInfo));
 	if (err != hipSuccess) goto alloc_fail;
 
-	err = hipMallocManaged((void**)&g_ctx.d_stats, sizeof(struct ValidationStats));
+	err = hipMallocManaged((void**)&g_ctx.d_stats, sizeof(struct RocmValidationStats));
 	if (err != hipSuccess) goto alloc_fail;
 
 	err = hipMallocManaged((void**)&g_ctx.d_validation_failed, sizeof(uint32_t));
@@ -763,10 +765,10 @@ extern "C" int rocm_kernel_validation_init(
 	err = hipMallocManaged((void**)&g_ctx.d_should_stop, sizeof(uint32_t));
 	if (err != hipSuccess) goto alloc_fail;
 
-	if (reset_validation_state() != VALIDATION_OK) {
+	if (reset_validation_state() != ROCM_VALIDATION_OK) {
 		free_validation_allocations();
 		memset(&g_ctx, 0, sizeof(g_ctx));
-		return VALIDATION_ERR_MEMSET;
+		return ROCM_VALIDATION_ERR_MEMSET;
 	}
 
 	g_initialized = 1;
@@ -791,7 +793,7 @@ extern "C" int rocm_kernel_validation_start(void *params, int num_blocks, int th
 	/*
 	 * PORT: the CUDA original accepts num_blocks and threads_per_block and
 	 * then ignores them, always launching calculate_validator_blocks()+1
-	 * blocks of VALIDATION_THREADS_PER_BLOCK. Honour them when non-zero.
+	 * blocks of ROCM_VALIDATION_THREADS_PER_BLOCK. Honour them when non-zero.
 	 *
 	 * The geometry is the one thing about this design that does not carry
 	 * across devices unchanged: the default is 33 blocks x 1024 threads,
@@ -803,26 +805,26 @@ extern "C" int rocm_kernel_validation_start(void *params, int num_blocks, int th
 	 */
 	const int blocks = (num_blocks > 0) ? num_blocks : g_ctx.num_blocks;
 	const int threads = (threads_per_block > 0) ? threads_per_block
-						    : VALIDATION_THREADS_PER_BLOCK;
+						    : ROCM_VALIDATION_THREADS_PER_BLOCK;
 
 	if (!g_initialized) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: Context not initialized\n");
 		return -1;
 	}
 	if (g_ctx.kernel_running) {
-		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: %s\n", rocm_kernel_validation_strerror(VALIDATION_ERR_ALREADY_RUNNING));
+		fprintf(stderr, VALIDATION_LOG_PREFIX " Error: %s\n", rocm_kernel_validation_strerror(ROCM_VALIDATION_ERR_ALREADY_RUNNING));
 		return -1;
 	}
 
-	hipError_t err = hipSetDevice(g_ctx.cuda_device_id);
+	hipError_t err = hipSetDevice(g_ctx.device_id);
 	if (err != hipSuccess) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX " Error setting GPU device: %s\n",
 		        hipGetErrorString(err));
 		return -1;
 	}
 
-	if (reset_validation_state() != VALIDATION_OK)
-		return VALIDATION_ERR_MEMSET;
+	if (reset_validation_state() != ROCM_VALIDATION_OK)
+		return ROCM_VALIDATION_ERR_MEMSET;
 
 	uint8_t *recv_slots_base = (uint8_t*)g_ctx.params.recv_slots_addr;
 
