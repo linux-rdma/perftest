@@ -70,9 +70,7 @@ static struct {
 int rocm_validation_init(struct memory_ctx *ctx,
 			 const struct validation_config *cfg)
 {
-	(void)ctx;
-
-	if (!cfg || !cfg->buffer_base)
+	if (!ctx || !cfg || !cfg->buffer_base)
 		return -1;
 	if (cfg->payload_size == 0 || cfg->ops_per_chunk == 0 ||
 	    cfg->num_qps == 0 || cfg->chunks_per_qp == 0)
@@ -88,7 +86,7 @@ int rocm_validation_init(struct memory_ctx *ctx,
 	g_rv.num_qps           = cfg->num_qps;
 	g_rv.chunks_per_qp     = cfg->chunks_per_qp;
 	g_rv.validation_mode   = cfg->validation_mode;
-	g_rv.device_id         = 0;   /* set from the memory ctx below */
+	g_rv.device_id         = rocm_memory_device_id(ctx);
 
 	/*
 	 * Stage the whole buffer, as the layout sizes it.
@@ -219,8 +217,15 @@ static int rocm_validation_stop_staged(struct data_validation_result *result)
 
 	memset(result, 0, sizeof(*result));
 
-	hipError_t err = hipMemcpy(g_rv.host_copy, g_rv.device_base,
-				   g_rv.device_span, hipMemcpyDeviceToHost);
+	hipError_t err = hipSetDevice(g_rv.device_id);
+	if (err != hipSuccess) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" rocm: hipSetDevice(%d) failed: %d\n", g_rv.device_id, err);
+		return -1;
+	}
+
+	err = hipMemcpy(g_rv.host_copy, g_rv.device_base,
+			g_rv.device_span, hipMemcpyDeviceToHost);
 	if (err != hipSuccess) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: hipMemcpy(DeviceToHost) failed: %d\n", err);

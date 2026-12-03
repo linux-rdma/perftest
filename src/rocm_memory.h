@@ -20,6 +20,9 @@ bool rocm_memory_dmabuf_supported();
 
 struct memory_ctx *rocm_memory_create(struct perftest_parameters *params);
 
+/* The HIP device --use_rocm selected for this context. */
+int rocm_memory_device_id(struct memory_ctx *ctx);
+
 
 #ifndef HAVE_ROCM
 

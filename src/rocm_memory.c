@@ -111,6 +111,12 @@ int rocm_memory_destroy(struct memory_ctx *ctx) {
 	return SUCCESS;
 }
 
+int rocm_memory_device_id(struct memory_ctx *ctx) {
+	struct rocm_memory_ctx *rocm_ctx = container_of(ctx, struct rocm_memory_ctx, base);
+
+	return rocm_ctx->device_id;
+}
+
 static void *rocm_memory_copy_host_to_buffer(void *dest, const void *src,
 					     size_t size)
 {
