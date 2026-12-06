@@ -21,6 +21,7 @@
 #include "supa_memory.h"
 #include "musa_memory.h"
 #include "rocm_memory.h"
+#include "ze_memory.h"
 #include "neuron_memory.h"
 #include "hl_memory.h"
 #include "mlu_memory.h"
@@ -827,6 +828,11 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 			}
 		}
 
+		if (ze_memory_supported()) {
+			printf("      --use_ze=<level zero device id>");
+			printf(" Use selected Intel GPU (Level Zero, dma-buf) for GPUDirect RDMA testing\n");
+		}
+
 		if (neuron_memory_supported()) {
 			printf("      --use_neuron=<logical neuron core id>");
 			printf(" Use selected logical neuron core for NeuronDirect RDMA testing\n");
@@ -1137,6 +1143,7 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->use_data_direct	= 0;
 	user_param->cuda_mem_type       = CUDA_MEM_AUTO;
 	user_param->rocm_device_id	= 0;
+	user_param->ze_device_id	= 0;
 	user_param->neuron_core_id	= 0;
 	user_param->mlu_device_id	= 0;
 	user_param->use_mlu_dmabuf	= 0;
@@ -2422,7 +2429,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		}
 	}
 
-	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA) &&
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_ZE) &&
 	    user_param->tst == LAT && user_param->verb == WRITE) {
 		printf(RESULT_LINE);
 		fprintf(stderr, "Perftest doesn't support device memory latency test with write (without immediate) verb; use --write_with_imm\n");
@@ -2432,7 +2439,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	/* Scatter2CQE makes the provider memcpy() small receives to the SGE address,
 	 * which is not CPU accessible for device memory, or a plain IOVA with --mr_iova.
 	 */
-	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_MLU ||
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_MLU || user_param->memory_type == MEMORY_ZE ||
 	     user_param->memory_type == MEMORY_DM || user_param->use_mr_iova) &&
 	    (user_param->verb == SEND || user_param->verb == SEND_IMM) &&
 	    (user_param->size <= 64 || user_param->test_method == RUN_ALL)) {
@@ -2442,7 +2449,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 	}
 
-	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA) &&
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_ZE) &&
 	    (int)user_param->size <= user_param->inline_size) {
 		printf(RESULT_LINE);
 		fprintf(stderr,"Perftest doesn't support device memory tests with inline messages\n");
@@ -3159,7 +3166,7 @@ static void ctx_set_max_inline(struct ibv_context *context,struct perftest_param
 	}
 
 	if (user_param->inline_size == DEF_INLINE) {
-		if (user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_SUPA){
+		if (user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_SUPA || user_param->memory_type == MEMORY_ZE){
 			user_param->inline_size = 0;
 			printf("Perftest doesn't supports device memory tests with inline messages: inline size set to 0\n");
 			return;
@@ -3304,6 +3311,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int use_musa_pcie_mapping_flag = 0;
 	static int use_rocm_flag = 0;
 	static int use_rocm_dmabuf_flag = 0;
+	static int use_ze_flag = 0;
 	static int use_neuron_flag = 0;
 	static int use_neuron_dmabuf_flag = 0;
 	static int use_hl_flag = 0;
@@ -3517,6 +3525,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "use_musa_pcie_mapping", .has_arg = 0, .flag = &use_musa_pcie_mapping_flag, .val = 1},
 			{ .name = "use_rocm",		.has_arg = 1, .flag = &use_rocm_flag, .val = 1},
 			{ .name = "use_rocm_dmabuf",	.has_arg = 0, .flag = &use_rocm_dmabuf_flag, .val = 1},
+			{ .name = "use_ze",		.has_arg = 1, .flag = &use_ze_flag, .val = 1},
 			{ .name = "use_neuron",		.has_arg = 1, .flag = &use_neuron_flag, .val = 1},
 			{ .name = "use_neuron_dmabuf",	.has_arg = 0, .flag = &use_neuron_dmabuf_flag, .val = 1},
 			{ .name = "use_hl",		.has_arg = 1, .flag = &use_hl_flag, .val = 1},
@@ -3988,6 +3997,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				    (use_musa_dmabuf_flag && !musa_memory_dmabuf_supported()) ||
 				    (use_rocm_flag && !rocm_memory_supported()) ||
 				    (use_rocm_dmabuf_flag && !rocm_memory_dmabuf_supported()) ||
+				    (use_ze_flag && !ze_memory_supported()) ||
 				    (use_neuron_flag && !neuron_memory_supported()) ||
 				    (use_neuron_dmabuf_flag && !neuron_memory_dmabuf_supported()) ||
 				    (use_hl_flag && !hl_memory_supported()) ||
@@ -4007,6 +4017,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				if (user_param->memory_type != MEMORY_HOST &&
 				    (mmap_file_flag || use_mlu_flag || use_neuron_flag || use_hl_flag ||
 						use_ib_dm_dmabuf_flag || use_system_dmabuf_flag ||
+					 (use_ze_flag && user_param->memory_type != MEMORY_ZE) ||
 					 (use_rocm_flag && user_param->memory_type != MEMORY_ROCM) ||
 					 ((use_musa_flag || use_musa_bus_id_flag) && user_param->memory_type != MEMORY_MUSA) ||
 				     ((use_supa_flag || use_supa_bus_id_flag) && user_param->memory_type != MEMORY_SUPA) ||
@@ -4103,6 +4114,12 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					user_param->memory_type = MEMORY_ROCM;
 					user_param->memory_create = rocm_memory_create;
 					use_rocm_flag = 0;
+				}
+				if (use_ze_flag) {
+					CHECK_VALUE_NON_NEGATIVE(user_param->ze_device_id,int,"Level Zero device",not_int_ptr);
+					user_param->memory_type = MEMORY_ZE;
+					user_param->memory_create = ze_memory_create;
+					use_ze_flag = 0;
 				}
 				if (use_rocm_dmabuf_flag) {
 					user_param->use_rocm_dmabuf = 1;
@@ -5048,6 +5065,8 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 
 	if (rocm_memory_supported())
 		printf(" Use ROCm memory : %s\n", user_param->memory_type == MEMORY_ROCM ? "ON" : "OFF");
+	if (ze_memory_supported())
+		printf(" Use Intel GPU (Level Zero) memory : %s\n", user_param->memory_type == MEMORY_ZE ? "ON" : "OFF");
 	if (musa_memory_supported())
 		printf(" Use MUSA memory : %s\n", user_param->memory_type == MEMORY_MUSA ? "ON" : "OFF");
 
@@ -5322,6 +5341,7 @@ static void write_test_info_to_file(int out_json_fds, struct perftest_parameters
 		temp = 1;
 
 	dprintf(out_json_fds, "\"Use_ROCm_memory\": \"%s\",\n", user_param->memory_type == MEMORY_ROCM ? "ON" : "OFF");
+	dprintf(out_json_fds, "\"Use_ZE_memory\": \"%s\",\n", user_param->memory_type == MEMORY_ZE ? "ON" : "OFF");
 	dprintf(out_json_fds, "\"Use_MUSA_memory\": \"%s\",\n", user_param->memory_type == MEMORY_MUSA ? "ON" : "OFF");
 
 	dprintf(out_json_fds, "\"Data_ex_method\": \"%s\"",exchange_state[temp]);
