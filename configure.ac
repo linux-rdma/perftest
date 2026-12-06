@@ -351,6 +351,35 @@ AS_IF([test "x$enable_rocm_dmabuf" = xyes], [
        AC_DEFINE([HAVE_ROCM_DMABUF], [1], [Enable ROCm DMABUF feature])
 	   ])
 
+AC_ARG_ENABLE([ze],
+              [AS_HELP_STRING([--enable-ze],
+                              [Enable Intel GPU (Level Zero) GPUDirect RDMA benchmarks (dma-buf)])
+              ],
+              [],
+              [enable_ze=no])
+
+AC_ARG_WITH([ze],
+            [AS_HELP_STRING([--with-ze=@<:@Level Zero installation prefix@:>@],
+                            [Provide path to Level Zero (include/level_zero, lib)])
+            ],
+            [AS_CASE([$with_ze],
+                     [yes|no], [],
+                     [CPPFLAGS="-I$with_ze/include $CPPFLAGS"
+                      LDFLAGS="-L$with_ze/lib64 -L$with_ze/lib -Wl,-rpath=$with_ze/lib64 -Wl,-rpath=$with_ze/lib $LDFLAGS"])
+            ])
+
+AS_IF([test "x$enable_ze" = xyes], [
+       AS_IF([test "x$HAVE_REG_DMABUF_MR" = "xno"],
+             [AC_MSG_ERROR([rdma-core doesn't support dmabuf mr registration])])
+       AC_CHECK_HEADERS([level_zero/ze_api.h], [],
+                        [AC_MSG_ERROR([cannot include level_zero/ze_api.h])])
+       AC_SEARCH_LIBS([zeInit], [ze_loader], [],
+                      [AC_MSG_ERROR([cannot link with -lze_loader])])
+       AC_DEFINE([HAVE_ZE], [1], [Enable Intel GPU Level Zero])
+       ])
+
+AM_CONDITIONAL([ZE], [test x$enable_ze = xyes])
+
 AC_TRY_LINK([
 #include <infiniband/verbs.h>],
         [int x = IBV_ACCESS_ON_DEMAND;],[HAVE_EX_ODP=yes], [HAVE_EX_ODP=no])
