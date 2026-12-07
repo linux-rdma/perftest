@@ -8,6 +8,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "memory.h"
 #include "config.h"
 
@@ -20,6 +22,20 @@ bool rocm_memory_dmabuf_supported();
 
 struct memory_ctx *rocm_memory_create(struct perftest_parameters *params);
 
+/* The HIP device --use_rocm selected for this context. */
+int rocm_memory_device_id(struct memory_ctx *ctx);
+
+
+/*
+ * An opt-in environment switch. Set to anything but "0" or the empty string
+ * turns it on, so NAME=0 means what it says.
+ */
+static inline bool rocm_env_enabled(const char *name)
+{
+	const char *v = getenv(name);
+
+	return v && *v && strcmp(v, "0") != 0;
+}
 
 #ifndef HAVE_ROCM
 
