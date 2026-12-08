@@ -670,6 +670,7 @@ struct perftest_parameters {
 	int				use_musa_dmabuf;
 	int				use_musa_pcie_mapping;
 	int				rocm_device_id;
+	char				*rocm_device_bus_id;
 	int				use_rocm_dmabuf;
 	int				neuron_core_id;
 	int				use_neuron_dmabuf;
