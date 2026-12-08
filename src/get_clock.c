@@ -45,6 +45,9 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 #include "get_clock.h"
 
 #ifndef DEBUG
@@ -57,6 +60,21 @@
 #define MEASUREMENTS 200
 #define USECSTEP 10
 #define USECSTART 100
+
+#if !defined(__s390x__) && !defined(__s390__)
+static inline int has_invariant_tsc(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+	unsigned int eax, ebx, ecx, edx;
+
+	/* Intel/AMD invariant TSC: CPUID.80000007H:EDX[8]. */
+	return __get_cpuid(0x80000007, &eax, &ebx, &ecx, &edx) &&
+		(edx & (1U << 8));
+#else
+	return 0;
+#endif
+}
+#endif
 
 /*
    Use linear regression to calculate cycles per microsecond.
@@ -217,6 +235,7 @@ static double calibrate_cpu_mhz(int no_cpu_freq_warn)
 	return sample_get_cpu_mhz();
 	#else
 	double sample, proc, delta;
+	int invariant_tsc = has_invariant_tsc();
 	sample = sample_get_cpu_mhz();
 	proc = proc_get_cpu_mhz(no_cpu_freq_warn);
 	#ifdef __aarch64__
@@ -228,11 +247,11 @@ static double calibrate_cpu_mhz(int no_cpu_freq_warn)
 		proc = sample;
 	#endif
 
-	if (!proc || !sample)
+	if (!sample || (!proc && !invariant_tsc))
 		return 0;
 
 	delta = proc > sample ? proc - sample : sample - proc;
-	if (delta / proc > 0.02) {
+	if (invariant_tsc || delta / proc > 0.02) {
 		return sample;
 	}
 	return proc;
