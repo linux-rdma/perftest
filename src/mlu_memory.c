@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #include <stdio.h>
@@ -242,6 +242,7 @@ struct memory_ctx *mlu_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = mlu_memory_copy_host_buffer;
 	ctx->base.copy_buffer_to_host = mlu_memory_copy_host_buffer;
 	ctx->base.copy_buffer_to_buffer = mlu_memory_copy_buffer_to_buffer;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_non_direct_access;
 	ctx->device_id = params->mlu_device_id;
 	ctx->use_dmabuf = params->use_mlu_dmabuf;
 

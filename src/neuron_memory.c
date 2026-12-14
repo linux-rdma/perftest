@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #include <stdio.h>
@@ -19,6 +19,7 @@ struct neuron_memory_ctx {
 	int core_id;
 	int max_tensors;
 	nrt_tensor_t **tensors;
+	uint64_t *buf_sizes;
 	int num_of_tensors;
 	bool use_dmabuf;
 };
@@ -59,6 +60,7 @@ int neuron_memory_destroy(struct memory_ctx *ctx) {
 	nrt_close();
 
 	free(neuron_ctx->tensors);
+	free(neuron_ctx->buf_sizes);
 	free(neuron_ctx);
 	return SUCCESS;
 }
@@ -107,8 +109,54 @@ int neuron_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_
 
 	neuron_ctx->num_of_tensors++;
 	*addr = d_A;
+	neuron_ctx->buf_sizes[tensor_index] = buf_size;
 	*can_init = false;
 	return SUCCESS;
+}
+
+int neuron_memory_compare_host_and_buffer(struct memory_ctx *ctx, const void *host_addr, const void *addr, size_t size)
+{
+	struct neuron_memory_ctx *neuron_ctx = container_of(ctx, struct neuron_memory_ctx, base);
+	void *staging_buf, *buf_base;
+	int res, i, idx = -1;
+	size_t offset;
+	NRT_STATUS result;
+
+	for (i = 0; i < neuron_ctx->num_of_tensors; i++) {
+		buf_base = nrt_tensor_get_va(neuron_ctx->tensors[i]);
+		if (buf_base == NULL) {
+			continue;
+		}
+
+		if (addr >= buf_base &&
+		    (char *)addr + size <= (char *)buf_base + neuron_ctx->buf_sizes[i]) {
+			idx = i;
+			break;
+		}
+	}
+
+	if (idx < 0) {
+		fprintf(stderr, "Neuron buffer not found for given address\n");
+		return FAILURE;
+	}
+
+	staging_buf = malloc(size);
+	if (!staging_buf) {
+		fprintf(stderr, "Failed to allocate staging buffer\n");
+		return FAILURE;
+	}
+
+	offset = (char *)addr - (char *)buf_base;
+	result = nrt_tensor_read(neuron_ctx->tensors[idx], staging_buf, offset, size);
+	if (result != NRT_SUCCESS) {
+		fprintf(stderr, "nrt_tensor_read failed for addr %p and size %zu with error %d\n", addr, size, (int)result);
+		free(staging_buf);
+		return FAILURE;
+	}
+	res = memcmp(host_addr, staging_buf, size);
+
+	free(staging_buf);
+	return res;
 }
 
 int neuron_memory_free_buffer(struct memory_ctx *ctx, int dmabuf_fd, void *addr, uint64_t size) {
@@ -138,9 +186,11 @@ struct memory_ctx *neuron_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = memcpy;
 	ctx->base.copy_buffer_to_host = memcpy;
 	ctx->base.copy_buffer_to_buffer = memcpy;
+	ctx->base.compare_host_and_buffer = neuron_memory_compare_host_and_buffer;
 	ctx->core_id = params->neuron_core_id;
 	ctx->max_tensors = params->num_of_qps * 2;
 	ALLOCATE(ctx->tensors, nrt_tensor_t* , ctx->max_tensors);
+	ALLOCATE(ctx->buf_sizes, uint64_t, ctx->max_tensors);
 	ctx->num_of_tensors = 0;
 	ctx->use_dmabuf = params->use_neuron_dmabuf;
 	return &ctx->base;
