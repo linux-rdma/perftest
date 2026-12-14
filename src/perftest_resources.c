@@ -4873,6 +4873,105 @@ cleaning:
 /******************************************************************************
  *
  ******************************************************************************/
+/******************************************************************************
+ * --timestamp_log: wall-clock post and completion times of run_iter_bw
+ *
+ * Rows are kept in a buffer allocated (and touched) before the run starts, so
+ * that logging costs one clock_gettime() and a store in the data path, and are
+ * written as CSV after the run:
+ *   kind,t_ns,count
+ *   p = work requests posted:  t_ns taken just before posting, count = posted so far
+ *   c = completions polled:    t_ns taken just after polling, count = completed so far
+ *   s = duration test state:   count = new state (START, SAMPLE, STOP_SAMPLE, END)
+ * t_ns is CLOCK_REALTIME in nanoseconds, so logs of several processes, also
+ * on several hosts with synchronized clocks, can be put on one time axis.
+ ******************************************************************************/
+struct ts_log_row {
+	uint64_t	t_ns;
+	uint64_t	count;
+	char		kind;
+};
+
+struct ts_log {
+	struct ts_log_row	*rows;
+	uint64_t		len;
+	uint64_t		cap;
+	uint64_t		dropped;
+	uint64_t		next_post;
+	uint64_t		next_comp;
+	int			state;
+};
+
+static inline uint64_t ts_log_now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_REALTIME, &t);
+	return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+}
+
+static inline void ts_log_add(struct ts_log *log, char kind, uint64_t t_ns, uint64_t count)
+{
+	if (log->len == log->cap) {
+		log->dropped++;
+		return;
+	}
+	log->rows[log->len].t_ns = t_ns;
+	log->rows[log->len].count = count;
+	log->rows[log->len].kind = kind;
+	log->len++;
+}
+
+static int ts_log_init(struct ts_log *log, struct perftest_parameters *user_param, uint64_t tot_iters)
+{
+	memset(log, 0, sizeof(*log));
+	log->cap = user_param->timestamp_log_max;
+	if (!log->cap)
+		log->cap = user_param->test_type == ITERATIONS ?
+			2 * (tot_iters / user_param->timestamp_log_every + 1) + 8 :
+			DEF_TIMESTAMP_LOG_MAX;
+	log->rows = calloc(log->cap, sizeof(*log->rows));
+	if (!log->rows) {
+		fprintf(stderr, " Failed to allocate %" PRIu64 " rows for --timestamp_log\n", log->cap);
+		return FAILURE;
+	}
+	/* fault the pages in now rather than during the measurement */
+	memset(log->rows, 0, log->cap * sizeof(*log->rows));
+	log->next_post = 1;
+	log->next_comp = user_param->timestamp_log_every;
+	log->state = -1;
+	return SUCCESS;
+}
+
+static int ts_log_write(struct ts_log *log, struct perftest_parameters *user_param)
+{
+	FILE *f;
+	uint64_t i;
+
+	f = fopen(user_param->timestamp_log_file, "w");
+	if (!f) {
+		fprintf(stderr, " Failed to open %s for --timestamp_log: %s\n",
+			user_param->timestamp_log_file, strerror(errno));
+		return FAILURE;
+	}
+	fprintf(f, "# perftest timestamp log, t_ns is CLOCK_REALTIME; size=%" PRIu64 " qps=%d tx_depth=%d"
+		" cq_mod=%d post_list=%d mode=%s every=%" PRIu64 " rows=%" PRIu64 " dropped=%" PRIu64 "\n",
+		user_param->size, user_param->num_of_qps, user_param->tx_depth, user_param->cq_mod,
+		user_param->post_list, user_param->test_type == DURATION ? "duration" : "iterations",
+		user_param->timestamp_log_every, log->len, log->dropped);
+	fprintf(f, "kind,t_ns,count\n");
+	for (i = 0; i < log->len; i++)
+		fprintf(f, "%c,%" PRIu64 ",%" PRIu64 "\n", log->rows[i].kind, log->rows[i].t_ns, log->rows[i].count);
+	if (fclose(f)) {
+		fprintf(stderr, " Failed to write %s for --timestamp_log\n", user_param->timestamp_log_file);
+		return FAILURE;
+	}
+	if (log->dropped)
+		fprintf(stderr, " Warning: --timestamp_log buffer was full, %" PRIu64 " rows were not logged;"
+			" raise --timestamp_log_max or --timestamp_log_every\n", log->dropped);
+	return SUCCESS;
+}
+
 int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	uint64_t           	totscnt = 0;
@@ -4898,6 +4997,9 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	int			send_flows_index = 0;
 	int			address_offset = 0;
 	int			flows_burst_iter = 0;
+	struct ts_log		ts_log_buf;
+	struct ts_log		*ts = NULL;	/* --timestamp_log */
+	uint64_t		ts_t = 0;
 
 	struct dyn_poll_ctx *dyn_ctx = init_dyn_poll_ctx(user_param);
 	if (!dyn_ctx) {
@@ -4911,6 +5013,14 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	#endif
 
 	ALLOCATE(wc ,struct ibv_wc ,dyn_ctx->config.max);
+	if (user_param->timestamp_log_file) {
+		if (ts_log_init(&ts_log_buf, user_param, (uint64_t)user_param->iters * user_param->num_of_qps)) {
+			return_value = FAILURE;
+			goto cleaning;
+		}
+		ts = &ts_log_buf;
+	}
+
 	if (user_param->test_type == DURATION) {
 		duration_param=user_param;
 		duration_param->state = START_STATE;
@@ -4972,6 +5082,11 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	while (totscnt < tot_iters  || totccnt < tot_iters ||
 		(user_param->test_type == DURATION && user_param->state != END_STATE) ) {
 
+		if (ts && user_param->test_type == DURATION && (int)user_param->state != ts->state) {
+			ts->state = user_param->state;
+			ts_log_add(ts, 's', ts_log_now(), ts->state);
+		}
+
 		/* main loop to run over all the qps and post each time n messages */
 		for (index =0 ; index < num_of_qps ; index++) {
 			if (user_param->rate_limit_type == SW_RATE_LIMIT && is_sending_burst == 0) {
@@ -5004,7 +5119,13 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 				if (user_param->test_type == DURATION && user_param->state == END_STATE)
 					break;
 
+			if (ts)
+				ts_t = ts_log_now();
 			err = post_send_method(ctx, index, user_param);
+			if (ts && !err && totscnt + user_param->post_list >= ts->next_post) {
+				ts_log_add(ts, 'p', ts_t, totscnt + user_param->post_list);
+				ts->next_post = totscnt + user_param->post_list + user_param->timestamp_log_every;
+			}
 			if (err) {
 				fprintf(stderr,"Couldn't post send: qp %d scnt=%lu || err=%d tx_depth=%d\n",index,ctx->scnt[index],err,user_param->tx_depth	);
 				return_value = FAILURE;
@@ -5074,6 +5195,9 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 					totccnt,
 					&user_param->dynamic_cqe_poll);
 
+				if (ts && ne > 0)
+					ts_t = ts_log_now();
+
 				if (ne > 0) {
 					for (i = 0; i < ne; i++) {
 						qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
@@ -5105,6 +5229,11 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 						}
 					}
 
+					if (ts && totccnt >= ts->next_comp) {
+						ts_log_add(ts, 'c', ts_t, totccnt);
+						ts->next_comp = totccnt + user_param->timestamp_log_every;
+					}
+
 					} else if (ne < 0) {
 						fprintf(stderr, "poll CQ failed %d\n",ne);
 						return_value = FAILURE;
@@ -5117,6 +5246,13 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 		user_param->tcompleted[0] = get_cycles();
 
 cleaning:
+	if (ts) {
+		if (user_param->test_type == DURATION && (int)user_param->state != ts->state)
+			ts_log_add(ts, 's', ts_log_now(), user_param->state);
+		if (ts_log_write(ts, user_param))
+			return_value = FAILURE;
+		free(ts->rows);
+	}
 	free(dyn_ctx);
 	free(wc);
 	return return_value;

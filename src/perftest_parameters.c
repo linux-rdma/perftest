@@ -754,6 +754,17 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf(" Run test forever, print results every <duration> seconds (SYMMETRIC)\n");
 	}
 
+	if (tst == BW) {
+		printf("      --timestamp_log=<file> ");
+		printf(" Write a CSV of wall-clock post and completion times of the client's operations\n");
+
+		printf("      --timestamp_log_every=<n> ");
+		printf(" Log a post or completion row only once n more operations were posted or completed (default 1)\n");
+
+		printf("      --timestamp_log_max=<rows> ");
+		printf(" Rows kept in memory during the run (default: enough for -n, %d with -D)\n", DEF_TIMESTAMP_LOG_MAX);
+	}
+
 	if (connection_type != RawEth) {
 		printf("      --retry_count=<value> ");
 		printf(" Set retry count value in rdma_cm mode\n");
@@ -1181,6 +1192,9 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cpu_util			= 0;
 	user_param->out_json			= 0;
 	user_param->out_json_file_name = strdup(DEFAULT_JSON_FILE_NAME);
+	user_param->timestamp_log_file	= NULL;
+	user_param->timestamp_log_every	= 1;
+	user_param->timestamp_log_max	= 0;
 	user_param->cpu_util_data.enable	= 0;
 	user_param->retry_count			= DEF_RETRY_COUNT;
 	user_param->dont_xchg_versions		= 0;
@@ -2055,6 +2069,28 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		if (user_param->noPeak == OFF)
 			printf(" WARNING: BW peak won't be measured in this run.\n");
 		user_param->noPeak = ON;
+	}
+
+	if (user_param->timestamp_log_file) {
+		const char *why = NULL;
+
+		if (user_param->tst != BW)
+			why = "is supported only in bandwidth tests";
+		else if (user_param->machine != CLIENT)
+			why = "logs the operations this side posts; use it on the client (or on the server with --reversed)";
+		else if (user_param->test_method == RUN_INFINITELY)
+			why = "is not supported with --run_infinitely";
+		else if (user_param->test_method == RUN_ALL)
+			why = "is not supported with -a (one log per message size is not implemented)";
+		else if (user_param->duplex)
+			why = "is not supported in bidirectional tests";
+		else if (validation_is_async(user_param->data_validation))
+			why = "is not supported with asynchronous data validation";
+		if (why) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --timestamp_log %s\n", why);
+			exit(1);
+		}
 	}
 
 	/* Run infinitely dependencies */
@@ -3290,6 +3326,9 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int cpu_util_flag = 0;
 	static int out_json_flag = 0;
 	static int out_json_file_flag = 0;
+	static int timestamp_log_flag = 0;
+	static int timestamp_log_every_flag = 0;
+	static int timestamp_log_max_flag = 0;
 	static int latency_gap_flag = 0;
 	static int flow_label_flag = 0;
 	static int retry_count_flag = 0;
@@ -3503,6 +3542,9 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "cpu_util",		.has_arg = 0, .flag = &cpu_util_flag, .val = 1},
 			{ .name = "out_json",		.has_arg = 0, .flag = &out_json_flag, .val = 1},
 			{ .name = "out_json_file",	.has_arg = 1, .flag = &out_json_file_flag, .val = 1},
+			{ .name = "timestamp_log",	.has_arg = 1, .flag = &timestamp_log_flag, .val = 1},
+			{ .name = "timestamp_log_every",	.has_arg = 1, .flag = &timestamp_log_every_flag, .val = 1},
+			{ .name = "timestamp_log_max",	.has_arg = 1, .flag = &timestamp_log_max_flag, .val = 1},
 			{ .name = "latency_gap",	.has_arg = 1, .flag = &latency_gap_flag, .val = 1},
 			{ .name = "flow_label",		.has_arg = 1, .flag = &flow_label_flag, .val = 1},
 			{ .name = "retry_count",	.has_arg = 1, .flag = &retry_count_flag, .val = 1},
@@ -4241,6 +4283,18 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				if (out_json_file_flag) {
 					user_param->out_json_file_name = strdup(optarg);
 					out_json_file_flag = 0;
+				}
+				if (timestamp_log_flag) {
+					user_param->timestamp_log_file = strdup(optarg);
+					timestamp_log_flag = 0;
+				}
+				if (timestamp_log_every_flag) {
+					CHECK_VALUE_IN_RANGE_UNS(user_param->timestamp_log_every,uint64_t,1,MAX_ITER,"Timestamp log every",not_int_ptr);
+					timestamp_log_every_flag = 0;
+				}
+				if (timestamp_log_max_flag) {
+					CHECK_VALUE_IN_RANGE_UNS(user_param->timestamp_log_max,uint64_t,1,MAX_ITER,"Timestamp log max",not_int_ptr);
+					timestamp_log_max_flag = 0;
 				}
 				if (mmap_offset_flag) {
 					CHECK_VALUE(user_param->mmap_offset,unsigned long,"mmap offset",not_int_ptr);

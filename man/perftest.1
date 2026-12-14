@@ -365,6 +365,27 @@ many different options and modes.
  Set the Traffic Class in GRH (if GRH is in use).
  Not relevant for raw_ethernet_fs_rate.
 .TP
+.B --timestamp_log=<file>
+ Write a CSV file with the wall-clock time at which the client posted work
+ requests and polled their completions, one "kind,t_ns,count" row per event:
+ p for posts (time taken just before posting, count of operations posted so far),
+ c for completions (time taken just after polling, count of operations completed
+ so far) and s for state changes of a duration test (count is the new state).
+ t_ns is CLOCK_REALTIME in nanoseconds, so logs of concurrent tests can be
+ compared on one time axis. A completion row is written per poll that returned
+ completions, so with CQ moderation (-Q) one row covers -Q operations.
+ Rows are kept in memory and written after the run.
+ Relevant only for unidirectional bandwidth tests in iterations (-n) or
+ duration (-D) mode, on the side that posts the operations.
+.TP
+.B --timestamp_log_every=<n>
+ Write a post or completion row only once n more operations were posted or
+ completed (default 1).
+.TP
+.B --timestamp_log_max=<rows>
+ Number of rows kept in memory (default: enough for the whole run with -n,
+ 4194304 with -D). Rows beyond it are counted but not logged.
+.TP
 .B --use-null-mr
  Allocate a null memory region with \fBibv_alloc_null_mr\fR(3)
 .TP
