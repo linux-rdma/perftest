@@ -17,11 +17,15 @@
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
-#define ROCM_CHECK(stmt)			\
-	do {					\
-	hipError_t result = (stmt);		\
-	ASSERT(hipSuccess == result);		\
-} while (0)
+#define ROCM_CHECK(stmt)						\
+	do {								\
+		hipError_t result = (stmt);				\
+		if (result != hipSuccess) {				\
+			fprintf(stderr, "%s failed: %s (%d)\n", #stmt,	\
+				hipGetErrorString(result), result);	\
+			return FAILURE;					\
+		}							\
+	} while (0)
 
 #define ACCEL_PAGE_SIZE (64 * 1024)
 
