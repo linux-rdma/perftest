@@ -2174,7 +2174,7 @@ static void generate_buffer_data(struct pingpong_context *ctx,
 				 void* buf)
 {
 	uint64_t i;
-	uint32_t *buf_ptr = (uint32_t*)buf;
+	uint32_t *staging_buf;
 	uint32_t current_data;
 
 	if (validation_is_sync(user_param->data_validation)) {
@@ -2192,20 +2192,29 @@ static void generate_buffer_data(struct pingpong_context *ctx,
 		current_data = init_perftest_rand_state();
 	}
 
+	staging_buf = malloc(ctx->buff_size);
+	if (!staging_buf) {
+		fprintf(stderr, "Failed to allocate staging buffer\n");
+		exit(1);
+	}
+
 	if (user_param->has_payload_modification) {
 		for (i = 0; i < ctx->buff_size; i++) {
-			((char*)buf)[i] = user_param->payload_content[i % user_param->payload_length];
+			((char *)staging_buf)[i] = user_param->payload_content[i % user_param->payload_length];
 		}
 	} else {
 		for (i = 0; i < ctx->buff_size/4; i++) {
 			if (user_param->validation_fill == VALIDATION_FILL_SERIAL) {
-				buf_ptr[i] = htonl(current_data);
+				staging_buf[i] = htonl(current_data);
 				current_data++;
 			} else {
-				buf_ptr[i] = htonl(perftest_rand(&current_data));
+				staging_buf[i] = htonl(perftest_rand(&current_data));
 			}
 		}
 	}
+
+	ctx->memory->copy_host_to_buffer(buf, staging_buf, ctx->buff_size);
+	free(staging_buf);
 }
 
 static int initialize_buffer_content(struct pingpong_context *ctx,
@@ -2260,12 +2269,18 @@ static int initialize_buffer_content(struct pingpong_context *ctx,
 		return 0;
 	}
 
-	if (!can_init_mem)
+	if (!can_init_mem && !validation_is_sync(user_param->data_validation))
 		return 0;
 
 	if (((user_param->verb == WRITE || user_param->verb == WRITE_IMM) && user_param->tst == LAT) ||
 	    (validation_is_sync(user_param->data_validation) && user_param->machine == SERVER)) {
-		memset(ctx->buf[qp_index], 0, ctx->buff_size);
+		void *staging_buf = calloc(1, ctx->buff_size);
+		if (!staging_buf) {
+			fprintf(stderr, "Failed to allocate staging buffer\n");
+			exit(1);
+		}
+		ctx->memory->copy_host_to_buffer(ctx->buf[qp_index], staging_buf, ctx->buff_size);
+		free(staging_buf);
 	} else {
 		generate_buffer_data(ctx, user_param, ctx->buf[qp_index]);
 	}
@@ -5569,7 +5584,7 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 							data_length -= UD_ADDITION;
 						}
 
-						if (memcmp((void*)expected_data_addr, (void*)actual_data_addr, data_length)) {
+						if (ctx->memory->compare_host_and_buffer(ctx->memory, (void*)expected_data_addr, (void*)actual_data_addr, data_length)) {
 							fprintf(stderr, "Data validation comparison failed, creating dump file.\n");
 							dump_validation_failure_debug_info(ctx, user_param, expected_data_addr,
 										   actual_data_addr, data_length, recv_offset, qp_index);

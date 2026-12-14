@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #ifndef MEMORY_H
@@ -57,6 +57,7 @@ struct memory_ctx {
 	void *(*copy_host_to_buffer)(void *dest, const void *src, size_t size);
 	void *(*copy_buffer_to_host)(void *dest, const void *src, size_t size);
 	void *(*copy_buffer_to_buffer)(void *dest, const void *src, size_t size);
+	int (*compare_host_and_buffer)(struct memory_ctx *ctx, const void *host_addr, const void *addr, size_t size);
 	/* Data validation interface (optional - NULL if not supported by memory type) */
 	int (*validation_init)(struct memory_ctx *ctx,
 		const struct validation_config *cfg);
@@ -64,5 +65,8 @@ struct memory_ctx {
 	int (*validation_stop)(struct memory_ctx *ctx, struct data_validation_result *result);
 	void (*validation_destroy)(struct memory_ctx *ctx);
 };
+
+int compare_host_and_buffer_direct_access(struct memory_ctx *ctx, const void *host_addr, const void *addr, size_t size);
+int compare_host_and_buffer_non_direct_access(struct memory_ctx *ctx, const void *host_addr, const void *addr, size_t size);
 
 #endif /* MEMORY_H */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #include <stdio.h>
@@ -138,6 +138,7 @@ struct memory_ctx *neuron_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = memcpy;
 	ctx->base.copy_buffer_to_host = memcpy;
 	ctx->base.copy_buffer_to_buffer = memcpy;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_direct_access;
 	ctx->core_id = params->neuron_core_id;
 	ctx->max_tensors = params->num_of_qps * 2;
 	ALLOCATE(ctx->tensors, nrt_tensor_t* , ctx->max_tensors);

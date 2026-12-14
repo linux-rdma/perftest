@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  * Copyright 2024 Advanced Micro Devices, Inc. All rights reserved.
  */
 
@@ -272,6 +272,7 @@ struct memory_ctx *rocm_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = rocm_memory_copy_host_to_buffer;
 	ctx->base.copy_buffer_to_host = rocm_memory_copy_buffer_to_host;
 	ctx->base.copy_buffer_to_buffer = rocm_memory_copy_buffer_to_buffer;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_non_direct_access;
 	ctx->base.validation_init = rocm_validation_init;
 	ctx->base.validation_start = rocm_validation_start;
 	ctx->base.validation_stop = rocm_validation_stop;
