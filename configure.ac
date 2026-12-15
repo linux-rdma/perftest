@@ -84,6 +84,10 @@ AC_HEADER_STDC
 AC_CHECK_HEADERS([infiniband/verbs.h],,[AC_MSG_ERROR([ibverbs header files not found])])
 AC_CHECK_LIB([ibverbs], [ibv_get_device_list], [], [AC_MSG_ERROR([libibverbs not found])])
 AC_CHECK_LIB([rdmacm], [rdma_create_event_channel], [], AC_MSG_ERROR([librdmacm-devel not found]))
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <rdma/rdma_cma.h>]], [[
+	(void)RDMA_OPTION_ID_ACK_TIMEOUT;
+]])], [AC_DEFINE([HAVE_RDMA_OPTION_ID_ACK_TIMEOUT], [1],
+	[Have the RDMA CM ACK timeout option])])
 AC_CHECK_LIB([ibumad], [umad_init], [LIBUMAD=-libumad], AC_MSG_ERROR([libibumad not found]))
 AC_CHECK_LIB([m], [log], [LIBMATH=-lm], AC_MSG_ERROR([libm not found]))
 
