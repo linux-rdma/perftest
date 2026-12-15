@@ -470,6 +470,14 @@ enum memory_type {
 	MEMORY_SYSTEM_DMABUF
 };
 
+enum rocm_mem_type {
+	ROCM_MEM_DEVICE = 0,	/* hipMalloc(): coarse-grained VRAM (default) */
+	ROCM_MEM_FINE_GRAINED,	/* hipExtMallocWithFlags(hipDeviceMallocFinegrained) */
+	ROCM_MEM_HOST,		/* hipHostMalloc(): pinned, host-mapped system memory */
+	ROCM_MEM_MANAGED,	/* hipMallocManaged() */
+	ROCM_MEM_TYPES
+};
+
 enum cuda_mem_type {
 	CUDA_MEM_DEVICE = 0,
 	CUDA_MEM_MANAGED,
@@ -672,6 +680,7 @@ struct perftest_parameters {
 	int				rocm_device_id;
 	char				*rocm_device_bus_id;
 	int				use_rocm_dmabuf;
+	int				rocm_mem_type;
 	int				neuron_core_id;
 	int				use_neuron_dmabuf;
 	char				*hl_device_bus_id;

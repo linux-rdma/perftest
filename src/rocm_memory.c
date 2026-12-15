@@ -36,6 +36,7 @@ struct rocm_memory_ctx {
 	char *device_bus_id;
 	bool use_dmabuf;
 	bool host_alloc;	/* buffers came from hipHostMalloc() */
+	int mem_type;		/* enum rocm_mem_type */
 };
 
 
@@ -191,12 +192,20 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 
 	/* Some RDMA devices cannot reach the GPU's VRAM even though the MR
 	 * registers cleanly -- the failure surfaces later, as a gather error on
-	 * the first work request. A host-mapped allocation is still addressable
-	 * by the GPU but lives in system memory, which such a device can reach.
-	 * Opt in with PERFTEST_ROCM_HOST_ALLOC=1. Note this measures host memory
-	 * rather than VRAM, so it diagnoses reachability, it does not benchmark
+	 * the first work request. Host-mapped memory is still addressable by
+	 * the GPU but lives in system memory, which such a device can reach.
+	 * Select it with --rocm_mem_type=host (or the older
+	 * PERFTEST_ROCM_HOST_ALLOC=1). Note this measures host memory rather
+	 * than VRAM, so it diagnoses reachability, it does not benchmark
 	 * peer-to-peer. */
-	if (rocm_env_enabled("PERFTEST_ROCM_HOST_ALLOC")) {
+	int mem_type = rocm_ctx->mem_type;
+
+	if (mem_type == ROCM_MEM_DEVICE && rocm_env_enabled("PERFTEST_ROCM_HOST_ALLOC"))
+		mem_type = ROCM_MEM_HOST;
+
+	rocm_ctx->host_alloc = false;
+	switch (mem_type) {
+	case ROCM_MEM_HOST:
 		error = hipHostMalloc(&d_A, buf_size,
 				      hipHostMallocMapped | hipHostMallocPortable);
 		if (error != hipSuccess) {
@@ -204,13 +213,31 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 			return FAILURE;
 		}
 		rocm_ctx->host_alloc = true;
-		printf("PERFTEST_ROCM_HOST_ALLOC: host-mapped GPU buffer\n");
-	} else {
+		printf("ROCm memory type host: host-mapped GPU buffer\n");
+		break;
+	case ROCM_MEM_FINE_GRAINED:
+		error = hipExtMallocWithFlags(&d_A, buf_size, hipDeviceMallocFinegrained);
+		if (error != hipSuccess) {
+			printf("hipExtMallocWithFlags(fine-grained) error=%d\n", error);
+			return FAILURE;
+		}
+		printf("ROCm memory type fine: fine-grained device buffer\n");
+		break;
+	case ROCM_MEM_MANAGED:
+		error = hipMallocManaged(&d_A, buf_size, hipMemAttachGlobal);
+		if (error != hipSuccess) {
+			printf("hipMallocManaged error=%d\n", error);
+			return FAILURE;
+		}
+		printf("ROCm memory type managed: managed buffer\n");
+		break;
+	default:
 		error = hipMalloc(&d_A, buf_size);
 		if (error != hipSuccess) {
 			printf("hipMalloc error=%d\n", error);
 			return FAILURE;
 		}
+		break;
 	}
 
 #ifdef HAVE_ROCM_DMABUF
@@ -303,6 +330,7 @@ struct memory_ctx *rocm_memory_create(struct perftest_parameters *params) {
 	ctx->device_bus_id = params->rocm_device_bus_id;
 	ctx->use_dmabuf = params->use_rocm_dmabuf;
 	ctx->host_alloc = false;
+	ctx->mem_type = params->rocm_mem_type;
 
 	return &ctx->base;
 }
