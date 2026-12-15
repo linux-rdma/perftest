@@ -2064,13 +2064,18 @@ int create_reg_cqs(struct pingpong_context *ctx,
 		.comp_vector = user_param->eq_num,
 	};
 
-	if (ctx->pad != ctx->pd) {
+	int cq_uses_pad = 0;
+
+#ifdef HAVE_CQ_EX_PD
+	cq_uses_pad = ctx->pad != ctx->pd;
+	if (cq_uses_pad) {
 		send_cq_attr.parent_domain = ctx->pad;
 		send_cq_attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
 	}
+#endif
 	ctx->send_cq = ibv_cq_ex_to_cq(ibv_create_cq_ex(ctx->context, &send_cq_attr));
 	if (!ctx->send_cq) {
-		if (ctx->pad == ctx->pd && errno == EOPNOTSUPP)
+		if (!cq_uses_pad && errno == EOPNOTSUPP)
 			goto cq_ex_not_supported;
 		fprintf(stderr, "Couldn't create CQ\n");
 		return FAILURE;
@@ -2083,10 +2088,12 @@ int create_reg_cqs(struct pingpong_context *ctx,
 			.channel = ctx->recv_channel,
 			.comp_vector = user_param->eq_num,
 		};
-		if (ctx->pad != ctx->pd) {
+#ifdef HAVE_CQ_EX_PD
+		if (cq_uses_pad) {
 			recv_cq_attr.parent_domain = ctx->pad;
 			recv_cq_attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
 		}
+#endif
 		ctx->recv_cq = ibv_cq_ex_to_cq(ibv_create_cq_ex(ctx->context, &recv_cq_attr));
 		if (!ctx->recv_cq) {
 			fprintf(stderr, "Couldn't create a receiver CQ\n");

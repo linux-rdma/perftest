@@ -780,6 +780,15 @@ else
 	HAVE_CQ_EX=no
 fi
 
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <infiniband/verbs.h>]], [[
+	struct ibv_cq_init_attr_ex attr;
+
+	attr.parent_domain = NULL;
+	attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
+	(void)attr;
+]])], [AC_DEFINE([HAVE_CQ_EX_PD], [1],
+	[Have CQ parent domain support])])
+
 AC_TRY_LINK([#include <infiniband/verbs.h>],
 	[ibv_alloc_td], [HAVE_TD_API=yes], [HAVE_TD_API=no])
 AM_CONDITIONAL([HAVE_TD_API], [test "x$HAVE_TD_API" = "xyes"])
