@@ -159,6 +159,8 @@
 #define MAX_HOP_LIMIT	(255)
 #define MIN_IB_PORT   (1)
 #define MIN_ITER      (5)
+#define MIN_ITER_BW   (1)
+#define DEF_TIMESTAMP_LOG_MAX (4194304)
 #define MAX_ITER      (4294967296)
 #define MIN_TX 	      (1)
 #define MAX_TX	      (15000)
@@ -709,6 +711,9 @@ struct perftest_parameters {
 	int 				cpu_util;
 	int 				out_json;
 	char				*out_json_file_name;
+	char				*timestamp_log_file;
+	uint64_t			timestamp_log_every;
+	uint64_t			timestamp_log_max;
 	struct cpu_util_data 		cpu_util_data;
 	int 				latency_gap;
 	int*  				flow_label;

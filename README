@@ -95,6 +95,11 @@ git clone <URL>, In our situation its --> git clone https://github.com/linux-rdm
   unsupported. Ctrl-C stops only the local endpoint, so stop the peer
   separately.
 
+- --timestamp_log=<file> makes a bandwidth test write the wall-clock time of
+  every post and completion of the client to a CSV file. Together with -n 1,
+  this lets one test run a steady stream while another issues a single
+  operation, and shows how that operation affects the stream over time.
+
 - The "-H" option in latency benchmarks dumps a histogram of the results.
   See xgraph, ygraph, r-base (http://www.r-project.org/), PSPP, or other 
   statistical analysis programs.
