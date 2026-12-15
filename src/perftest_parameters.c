@@ -821,6 +821,8 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 			printf("      --use_rocm=<rocm device id>");
 			printf(" Use selected ROCm device for GPUDirect RDMA testing\n");
 
+			printf("      --rocm_mem_type=<type>");
+			printf(" Set ROCm memory type <type>=device(default, hipMalloc),fine(fine-grained device memory),host(pinned host memory),managed\n");
 			printf("      --use_rocm_bus_id=<rocm full BUS id>");
 			printf(" Use ROCm specific device, based on its full PCIe address (domain:bus:device.function), for GPUDirect RDMA testing\n");
 
@@ -1141,6 +1143,7 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cuda_mem_type       = CUDA_MEM_AUTO;
 	user_param->rocm_device_id	= 0;
 	user_param->rocm_device_bus_id	= NULL;
+	user_param->rocm_mem_type	= ROCM_MEM_DEVICE;
 	user_param->neuron_core_id	= 0;
 	user_param->mlu_device_id	= 0;
 	user_param->use_mlu_dmabuf	= 0;
@@ -3310,6 +3313,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int use_rocm_flag = 0;
 	static int use_rocm_bus_id_flag = 0;
 	static int use_rocm_dmabuf_flag = 0;
+	static int rocm_mem_type_flag = 0;
 	static int use_neuron_flag = 0;
 	static int use_neuron_dmabuf_flag = 0;
 	static int use_hl_flag = 0;
@@ -3524,6 +3528,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "use_rocm",		.has_arg = 1, .flag = &use_rocm_flag, .val = 1},
 			{ .name = "use_rocm_bus_id",	.has_arg = 1, .flag = &use_rocm_bus_id_flag, .val = 1},
 			{ .name = "use_rocm_dmabuf",	.has_arg = 0, .flag = &use_rocm_dmabuf_flag, .val = 1},
+			{ .name = "rocm_mem_type",	.has_arg = 1, .flag = &rocm_mem_type_flag, .val = 1},
 			{ .name = "use_neuron",		.has_arg = 1, .flag = &use_neuron_flag, .val = 1},
 			{ .name = "use_neuron_dmabuf",	.has_arg = 0, .flag = &use_neuron_dmabuf_flag, .val = 1},
 			{ .name = "use_hl",		.has_arg = 1, .flag = &use_hl_flag, .val = 1},
@@ -4121,6 +4126,21 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				if (use_rocm_dmabuf_flag) {
 					user_param->use_rocm_dmabuf = 1;
 					use_rocm_dmabuf_flag = 0;
+				}
+				if (rocm_mem_type_flag) {
+					if (!strcmp(optarg, "device"))
+						user_param->rocm_mem_type = ROCM_MEM_DEVICE;
+					else if (!strcmp(optarg, "fine"))
+						user_param->rocm_mem_type = ROCM_MEM_FINE_GRAINED;
+					else if (!strcmp(optarg, "host"))
+						user_param->rocm_mem_type = ROCM_MEM_HOST;
+					else if (!strcmp(optarg, "managed"))
+						user_param->rocm_mem_type = ROCM_MEM_MANAGED;
+					else {
+						fprintf(stderr, "invalid ROCm memory type '%s', expected device, fine, host or managed\n", optarg);
+						return FAILURE;
+					}
+					rocm_mem_type_flag = 0;
 				}
 				if (use_neuron_flag) {
 					user_param->neuron_core_id = strtol(optarg, NULL, 0);
@@ -4759,6 +4779,15 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	}
 	if (user_param->use_rocm_dmabuf && user_param->memory_type != MEMORY_ROCM) {
 		fprintf(stderr, "ROCm DMA-BUF cannot be used without ROCm\n");
+		return FAILURE;
+	}
+	if (user_param->rocm_mem_type != ROCM_MEM_DEVICE && user_param->memory_type != MEMORY_ROCM) {
+		fprintf(stderr, "--rocm_mem_type cannot be used without --use_rocm or --use_rocm_bus_id\n");
+		return FAILURE;
+	}
+	if (user_param->use_rocm_dmabuf &&
+	    (user_param->rocm_mem_type == ROCM_MEM_HOST || user_param->rocm_mem_type == ROCM_MEM_MANAGED)) {
+		fprintf(stderr, "--rocm_mem_type=host and managed cannot be exported as DMA-BUF; do not combine them with --use_rocm_dmabuf\n");
 		return FAILURE;
 	}
 	if (user_param->use_neuron_dmabuf && user_param->memory_type != MEMORY_NEURON) {
