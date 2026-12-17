@@ -10,6 +10,8 @@
 #endif
 #include <errno.h>
 #include <arpa/inet.h>
+#include <poll.h>
+#include <time.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -116,6 +118,30 @@ int strverscmp (const char *s1, const char *s2)
 
 static const char *sideArray[]  = {"local", "remote"};
 static const char *gidArray[]   = {"GID"  , "MGID"};
+
+struct comm_deadline {
+	struct timespec warning;
+	struct timespec expires;
+	unsigned int timeout_seconds;
+	int warning_enabled;
+	int enabled;
+};
+
+static int comm_deadline_init(struct comm_deadline *deadline,
+		unsigned int timeout_seconds);
+static int comm_timespec_remaining_ms(const struct timespec *expires);
+static int comm_deadline_remaining_ms(const struct comm_deadline *deadline);
+static int comm_deadline_next_ms(struct comm_deadline *deadline);
+static int comm_deadline_warning_due(struct comm_deadline *deadline);
+static int comm_poll_cq(struct ibv_cq *cq,
+		struct ibv_wc *wc,
+		struct comm_deadline *deadline, const char *operation);
+static int comm_poll_cq_terminal(struct ibv_cq *cq, struct ibv_wc *wc);
+static int comm_socket_write(int fd, const void *buffer, size_t size,
+		struct comm_deadline *deadline);
+static int comm_socket_read(int fd, void *buffer, size_t size,
+		struct comm_deadline *deadline);
+static int comm_socket_read_terminal(int fd, void *buffer, size_t size);
 
 static inline int valid_mtu_size(int mtu_size)
 {
@@ -300,7 +326,8 @@ static int create_ah_from_wc_recv(struct pingpong_context *ctx,
  *
  ******************************************************************************/
 static int ethernet_write_keys(struct pingpong_dest *my_dest,
-		struct perftest_comm *comm)
+		struct perftest_comm *comm,
+		struct comm_deadline *deadline)
 {
 	int dv = comm->rdma_params->data_validation;
 
@@ -316,8 +343,8 @@ static int ethernet_write_keys(struct pingpong_dest *my_dest,
 					my_dest->qpn, my_dest->psn, my_dest->rkey, my_dest->vaddr,
 					my_dest->srqn);
 
-		if (write(comm->rdma_params->sockfd, msg, sizeof msg) != sizeof msg) {
-			perror("client write");
+		if (comm_socket_write(comm->rdma_params->sockfd, msg,
+				sizeof(msg), deadline)) {
 			fprintf(stderr, "Couldn't send local address\n");
 			return 1;
 		}
@@ -353,8 +380,8 @@ static int ethernet_write_keys(struct pingpong_dest *my_dest,
 					my_dest->srqn);
 		}
 
-		if (write(comm->rdma_params->sockfd, msg, sizeof msg) != sizeof msg) {
-			perror("client write");
+		if (comm_socket_write(comm->rdma_params->sockfd, msg,
+				sizeof(msg), deadline)) {
 			fprintf(stderr, "Couldn't send local address\n");
 			return 1;
 		}
@@ -368,7 +395,8 @@ static int ethernet_write_keys(struct pingpong_dest *my_dest,
  *
  ******************************************************************************/
 static int ethernet_read_keys(struct pingpong_dest *rem_dest,
-		struct perftest_comm *comm)
+		struct perftest_comm *comm, enum comm_handshake_role role,
+		struct comm_deadline *deadline)
 {
 	int dv = comm->rdma_params->data_validation;
 
@@ -378,7 +406,12 @@ static int ethernet_read_keys(struct pingpong_dest *rem_dest,
 		int msg_size = dv ? KEY_MSG_SIZE_DV : KEY_MSG_SIZE;
 		char msg[msg_size];
 
-		if (read(comm->rdma_params->sockfd, msg, msg_size) != msg_size) {
+		if ((role == COMM_HANDSHAKE_TERMINAL &&
+		     comm_socket_read_terminal(comm->rdma_params->sockfd, msg,
+			     msg_size)) ||
+		    (role == COMM_HANDSHAKE_SETUP &&
+		     comm_socket_read(comm->rdma_params->sockfd, msg,
+			     msg_size, deadline))) {
 			fprintf(stderr, "ethernet_read_keys: Couldn't read remote address\n");
 			return 1;
 		}
@@ -416,7 +449,12 @@ static int ethernet_read_keys(struct pingpong_dest *rem_dest,
 		char tmp[120];
 		int i;
 
-		if (read(comm->rdma_params->sockfd, msg, msg_size) != msg_size) {
+		if ((role == COMM_HANDSHAKE_TERMINAL &&
+		     comm_socket_read_terminal(comm->rdma_params->sockfd, msg,
+			     msg_size)) ||
+		    (role == COMM_HANDSHAKE_SETUP &&
+		     comm_socket_read(comm->rdma_params->sockfd, msg,
+			     msg_size, deadline))) {
 			fprintf(stderr, "ethernet_read_keys: Couldn't read remote address\n");
 			return 1;
 		}
@@ -491,13 +529,13 @@ static int ethernet_read_keys(struct pingpong_dest *rem_dest,
  *
  ******************************************************************************/
 static int rdma_write_keys(struct pingpong_dest *my_dest,
-		struct perftest_comm *comm)
+		struct perftest_comm *comm,
+		struct comm_deadline *deadline)
 {
 	struct ibv_send_wr wr;
 	struct ibv_send_wr *bad_wr;
 	struct ibv_sge list;
 	struct ibv_wc wc;
-	int ne;
 
 	#ifdef HAVE_ENDIAN
 	int i;
@@ -538,9 +576,9 @@ static int rdma_write_keys(struct pingpong_dest *my_dest,
 		return 1;
 	}
 
-	do {
-		ne = ibv_poll_cq(comm->rdma_ctx->send_cq, 1,&wc);
-	} while (ne == 0);
+	if (comm_poll_cq(comm->rdma_ctx->send_cq, &wc,
+			 deadline, "SEND"))
+		return 1;
 
 	//coverity[uninit_use]
 	if (wc.status || wc.opcode != IBV_WC_SEND || wc.wr_id != SYNC_SPEC_ID) {
@@ -555,28 +593,21 @@ static int rdma_write_keys(struct pingpong_dest *my_dest,
  *
  ******************************************************************************/
 static int rdma_read_keys(struct pingpong_dest *rem_dest,
-		struct perftest_comm *comm)
+		struct perftest_comm *comm, enum comm_handshake_role role,
+		struct comm_deadline *deadline)
 {
 	#ifdef HAVE_ENDIAN
 	struct pingpong_dest a_rem_dest;
 	#endif
 	struct ibv_wc wc;
-	int ne;
 
-	unsigned long timeout_counter = 0;
-
-	do {
-		ne = ibv_poll_cq(comm->rdma_ctx->recv_cq, 1, &wc);
-		if (ne == 0) {
-			timeout_counter++;
-			usleep(2000); /* sleep 2ms before polling cq again */
-			if (timeout_counter > MAX_TIMEOUT_ITER) {
-				fprintf(stderr,
-					"Error: Timeout waiting for remote data.\n");
-				return 1;
-			}
-		}
-	} while (ne == 0);
+	if (role == COMM_HANDSHAKE_TERMINAL) {
+		if (comm_poll_cq_terminal(comm->rdma_ctx->recv_cq, &wc))
+			return 1;
+	} else if (comm_poll_cq(comm->rdma_ctx->recv_cq, &wc, deadline,
+			"RECV")) {
+		return 1;
+	}
 
 	if (wc.status || !(wc.opcode & IBV_WC_RECV) || wc.wr_id != SYNC_SPEC_ID) {
 		//coverity[uninit_use_in_call]
@@ -1613,12 +1644,23 @@ int establish_connection(struct perftest_comm *comm)
 /******************************************************************************
  *
  ******************************************************************************/
-int ctx_hand_shake(struct perftest_comm *comm,
+int ctx_hand_shake_timeout(struct perftest_comm *comm,
 		struct pingpong_dest *my_dest,
-		struct pingpong_dest *rem_dest)
+		struct pingpong_dest *rem_dest,
+		enum comm_handshake_role role,
+		unsigned int timeout_seconds)
 {
-	int (*read_func_ptr) (struct pingpong_dest*,struct perftest_comm*);
-	int (*write_func_ptr)(struct pingpong_dest*,struct perftest_comm*);
+	int (*read_func_ptr)(struct pingpong_dest *, struct perftest_comm *,
+			enum comm_handshake_role,
+			struct comm_deadline *);
+	int (*write_func_ptr)(struct pingpong_dest *, struct perftest_comm *,
+			struct comm_deadline *);
+	struct comm_deadline deadline;
+	struct comm_deadline *finite_deadline = NULL;
+
+	if (role != COMM_HANDSHAKE_SETUP &&
+	    role != COMM_HANDSHAKE_TERMINAL)
+		return 1;
 
 	if (comm->rdma_params->use_rdma_cm || comm->rdma_params->work_rdma_cm) {
 		read_func_ptr  = &rdma_read_keys;
@@ -1629,14 +1671,23 @@ int ctx_hand_shake(struct perftest_comm *comm,
 		write_func_ptr = &ethernet_write_keys;
 
 	}
+	if (role == COMM_HANDSHAKE_SETUP || comm->rdma_params->servername) {
+		if (comm_deadline_init(&deadline, timeout_seconds))
+			return 1;
+		finite_deadline = &deadline;
+	}
 
 	rem_dest->gid_index = my_dest->gid_index;
+	/*
+	 * Terminal read helpers intentionally ignore finite_deadline. Only the
+	 * matching write leg is bounded.
+	 */
 	if (comm->rdma_params->servername) {
-		if ((*write_func_ptr)(my_dest,comm)) {
+		if ((*write_func_ptr)(my_dest, comm, finite_deadline)) {
 			fprintf(stderr," Unable to write to socket/rdma_cm\n");
 			return 1;
 		}
-		if ((*read_func_ptr)(rem_dest,comm)) {
+		if ((*read_func_ptr)(rem_dest, comm, role, finite_deadline)) {
 			fprintf(stderr," Unable to read from socket/rdma_cm\n");
 			return 1;
 		}
@@ -1644,17 +1695,39 @@ int ctx_hand_shake(struct perftest_comm *comm,
 		/*Server side will wait for the client side to reach the write function.*/
 	} else {
 
-		if ((*read_func_ptr)(rem_dest,comm)) {
+		if ((*read_func_ptr)(rem_dest, comm, role, finite_deadline)) {
 			fprintf(stderr," Unable to read to socket/rdma_cm\n");
 			return 1;
 		}
-		if ((*write_func_ptr)(my_dest,comm)) {
+		if (role == COMM_HANDSHAKE_TERMINAL) {
+			if (comm_deadline_init(&deadline, timeout_seconds))
+				return 1;
+			finite_deadline = &deadline;
+		}
+		if ((*write_func_ptr)(my_dest, comm, finite_deadline)) {
 			fprintf(stderr," Unable to write from socket/rdma_cm\n");
 			return 1;
 		}
 	}
 
 	return 0;
+}
+
+int ctx_hand_shake(struct perftest_comm *comm,
+		struct pingpong_dest *my_dest,
+		struct pingpong_dest *rem_dest)
+{
+	return ctx_hand_shake_timeout(comm, my_dest, rem_dest,
+			COMM_HANDSHAKE_SETUP, COMM_EXCHANGE_TIMEOUT_SEC);
+}
+
+int ctx_hand_shake_terminal(struct perftest_comm *comm,
+		struct pingpong_dest *my_dest,
+		struct pingpong_dest *rem_dest)
+{
+	return ctx_hand_shake_timeout(comm, my_dest, rem_dest,
+			COMM_HANDSHAKE_TERMINAL,
+			COMM_EXCHANGE_TIMEOUT_SEC);
 }
 
 
@@ -1729,6 +1802,511 @@ int ctx_xchg_data_rdma( struct perftest_comm *comm,
 	return 0;
 }
 
+static int comm_deadline_init(struct comm_deadline *deadline,
+		unsigned int timeout_seconds)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+		perror("clock_gettime");
+		return 1;
+	}
+	deadline->warning = now;
+	deadline->expires = now;
+	deadline->warning.tv_sec += COMM_EXCHANGE_WARNING_SEC;
+	deadline->expires.tv_sec += timeout_seconds;
+	deadline->timeout_seconds = timeout_seconds;
+	deadline->warning_enabled = timeout_seconds > COMM_EXCHANGE_WARNING_SEC;
+	deadline->enabled = 1;
+	return 0;
+}
+
+static int comm_timespec_remaining_ms(const struct timespec *expires)
+{
+	struct timespec now;
+	time_t seconds;
+	long nanoseconds;
+	uint64_t milliseconds;
+
+	if (!expires)
+		return -1;
+	if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+		perror("clock_gettime");
+		return -2;
+	}
+	seconds = expires->tv_sec - now.tv_sec;
+	nanoseconds = expires->tv_nsec - now.tv_nsec;
+	if (nanoseconds < 0) {
+		seconds--;
+		nanoseconds += 1000000000L;
+	}
+	if (seconds < 0 || (!seconds && !nanoseconds))
+		return 0;
+	milliseconds = (uint64_t)seconds * 1000;
+	milliseconds += (nanoseconds + 999999L) / 1000000L;
+	if (milliseconds > INT_MAX)
+		return INT_MAX;
+	return milliseconds;
+}
+
+static int comm_deadline_remaining_ms(const struct comm_deadline *deadline)
+{
+	if (!deadline || !deadline->enabled)
+		return -1;
+	return comm_timespec_remaining_ms(&deadline->expires);
+}
+
+static int comm_deadline_warning_remaining_ms(
+		const struct comm_deadline *deadline)
+{
+	if (!deadline || !deadline->warning_enabled)
+		return -1;
+	return comm_timespec_remaining_ms(&deadline->warning);
+}
+
+static int comm_deadline_next_ms(struct comm_deadline *deadline)
+{
+	int remaining;
+	int warning;
+
+	remaining = comm_deadline_remaining_ms(deadline);
+	if (remaining <= 0)
+		return remaining;
+	warning = comm_deadline_warning_remaining_ms(deadline);
+	if (warning == -2)
+		return -2;
+	if (warning >= 0 && warning < remaining)
+		return warning;
+	return remaining;
+}
+
+static int comm_deadline_warning_due(struct comm_deadline *deadline)
+{
+	int remaining;
+
+	if (!deadline || !deadline->warning_enabled)
+		return 0;
+	remaining = comm_deadline_warning_remaining_ms(deadline);
+	if (remaining == -2) {
+		deadline->warning_enabled = 0;
+		return -1;
+	}
+	if (remaining)
+		return 0;
+	deadline->warning_enabled = 0;
+	return 1;
+}
+
+static int comm_poll_cq(struct ibv_cq *cq,
+		struct ibv_wc *wc,
+		struct comm_deadline *deadline, const char *operation)
+{
+	int remaining;
+	int warning;
+	int ne;
+
+	for (;;) {
+		ne = ibv_poll_cq(cq, 1, wc);
+		if (ne > 0)
+			return 0;
+		if (ne < 0) {
+			fprintf(stderr, "%s CQ poll failed: %d\n", operation,
+				ne);
+			return 1;
+		}
+		remaining = comm_deadline_remaining_ms(deadline);
+		if (remaining == -2)
+			return 1;
+		if (!remaining) {
+			fprintf(stderr,
+				"Timeout waiting for RDMA %s completion\n",
+				operation);
+			return 1;
+		}
+		warning = comm_deadline_warning_due(deadline);
+		if (warning < 0)
+			return 1;
+		if (warning)
+			fprintf(stderr, "Still waiting for RDMA %s completion "
+				"after %u min; timeout is %u min.\n",
+				operation, COMM_EXCHANGE_WARNING_SEC / 60,
+				deadline->timeout_seconds / 60);
+		usleep(2000);
+	}
+}
+
+static int comm_terminal_timer_start(struct timespec *start,
+		struct comm_deadline *warning)
+{
+	if (clock_gettime(CLOCK_MONOTONIC, start)) {
+		perror("clock_gettime");
+		warning->enabled = 0;
+		return 1;
+	}
+	warning->expires = *start;
+	warning->expires.tv_sec += COMM_EXCHANGE_WARNING_SEC;
+	warning->enabled = 1;
+	return 0;
+}
+
+static void comm_terminal_timer_reset(struct comm_deadline *warning)
+{
+	if (clock_gettime(CLOCK_MONOTONIC, &warning->expires)) {
+		perror("clock_gettime");
+		warning->enabled = 0;
+		return;
+	}
+	warning->expires.tv_sec += COMM_EXCHANGE_WARNING_SEC;
+	warning->enabled = 1;
+}
+
+static void comm_terminal_warn(const struct timespec *start,
+		struct comm_deadline *warning)
+{
+	struct timespec now;
+	time_t elapsed;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+		perror("clock_gettime");
+		warning->enabled = 0;
+		return;
+	}
+	elapsed = now.tv_sec - start->tv_sec;
+	if (now.tv_nsec < start->tv_nsec)
+		elapsed--;
+	fprintf(stderr, "Still waiting for the peer to finish "
+		"(%llu min elapsed).\n",
+		(unsigned long long)elapsed / 60);
+	warning->expires = now;
+	warning->expires.tv_sec += COMM_EXCHANGE_WARNING_SEC;
+	warning->enabled = 1;
+}
+
+static int comm_poll_cq_terminal(struct ibv_cq *cq, struct ibv_wc *wc)
+{
+	struct comm_deadline warning;
+	struct timespec start;
+	int remaining;
+	int ne;
+
+	comm_terminal_timer_start(&start, &warning);
+	for (;;) {
+		ne = ibv_poll_cq(cq, 1, wc);
+		if (ne > 0)
+			return 0;
+		if (ne < 0) {
+			fprintf(stderr, "RECV CQ poll failed: %d\n", ne);
+			return 1;
+		}
+		remaining = comm_deadline_remaining_ms(&warning);
+		if (!remaining)
+			comm_terminal_warn(&start, &warning);
+		else if (remaining == -2)
+			warning.enabled = 0;
+		usleep(2000);
+	}
+}
+
+static int comm_wait_socket(int fd, short events,
+		struct comm_deadline *deadline, const char *operation)
+{
+	struct pollfd pollfd;
+	int remaining;
+	int warning;
+	int ret;
+
+	pollfd.fd = fd;
+	pollfd.events = events;
+	for (;;) {
+		remaining = comm_deadline_next_ms(deadline);
+		if (remaining == -2)
+			return 1;
+		if (!remaining && !comm_deadline_remaining_ms(deadline)) {
+			fprintf(stderr, "Timeout waiting for %s\n", operation);
+			return 1;
+		}
+		ret = poll(&pollfd, 1, remaining);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret < 0) {
+			perror("poll");
+			return 1;
+		}
+		if (!ret) {
+			warning = comm_deadline_warning_due(deadline);
+			if (warning < 0)
+				return 1;
+			if (warning) {
+				fprintf(stderr, "Still waiting for socket %s "
+					"after %u min; timeout is %u min.\n",
+					operation,
+					COMM_EXCHANGE_WARNING_SEC / 60,
+					deadline->timeout_seconds / 60);
+				continue;
+			}
+			fprintf(stderr, "Timeout waiting for socket %s\n",
+				operation);
+			return 1;
+		}
+		if (pollfd.revents & events)
+			return 0;
+		if (events == POLLIN && (pollfd.revents & POLLHUP))
+			return 0;
+		fprintf(stderr, "Socket %s failed, revents %#x\n", operation,
+			pollfd.revents);
+		return 1;
+	}
+}
+
+static int comm_socket_write(int fd, const void *buffer, size_t size,
+		struct comm_deadline *deadline)
+{
+	const char *data = buffer;
+	size_t offset = 0;
+	ssize_t ret;
+	int flags = MSG_DONTWAIT;
+
+#ifdef MSG_NOSIGNAL
+	flags |= MSG_NOSIGNAL;
+#endif
+	while (offset < size) {
+		if (comm_wait_socket(fd, POLLOUT, deadline, "write"))
+			return 1;
+		ret = send(fd, data + offset, size - offset, flags);
+		if (ret < 0 && (errno == EINTR || errno == EAGAIN ||
+			    errno == EWOULDBLOCK))
+			continue;
+		if (ret <= 0) {
+			perror("socket write");
+			return 1;
+		}
+		offset += ret;
+	}
+	return 0;
+}
+
+static int comm_socket_read(int fd, void *buffer, size_t size,
+		struct comm_deadline *deadline)
+{
+	char *data = buffer;
+	size_t offset = 0;
+	ssize_t ret;
+
+	while (offset < size) {
+		if (comm_wait_socket(fd, POLLIN, deadline, "read"))
+			return 1;
+		ret = recv(fd, data + offset, size - offset, MSG_DONTWAIT);
+		if (ret < 0 && (errno == EINTR || errno == EAGAIN ||
+			    errno == EWOULDBLOCK))
+			continue;
+		if (ret < 0) {
+			perror("socket read");
+			return 1;
+		}
+		if (!ret) {
+			fprintf(stderr, "Socket closed during read\n");
+			return 1;
+		}
+		offset += ret;
+	}
+	return 0;
+}
+
+static int comm_socket_read_terminal(int fd, void *buffer, size_t size)
+{
+	struct comm_deadline warning;
+	struct timespec start;
+	struct pollfd pollfd;
+	char *data = buffer;
+	size_t offset = 0;
+	ssize_t received;
+	int remaining;
+	int ret;
+	int warnings_enabled;
+
+	warnings_enabled = !comm_terminal_timer_start(&start, &warning);
+	pollfd.fd = fd;
+	pollfd.events = POLLIN;
+	while (offset < size) {
+		remaining = comm_deadline_remaining_ms(&warning);
+		if (remaining == -2) {
+			warning.enabled = 0;
+			warnings_enabled = 0;
+			remaining = -1;
+		}
+		ret = poll(&pollfd, 1, remaining);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret < 0) {
+			perror("poll");
+			return 1;
+		}
+		if (!ret) {
+			comm_terminal_warn(&start, &warning);
+			continue;
+		}
+		if (!(pollfd.revents & (POLLIN | POLLHUP))) {
+			fprintf(stderr, "Socket read failed, revents %#x\n",
+				pollfd.revents);
+			return 1;
+		}
+		received = recv(fd, data + offset, size - offset,
+				MSG_DONTWAIT);
+		if (received < 0 && (errno == EINTR || errno == EAGAIN ||
+				    errno == EWOULDBLOCK))
+			continue;
+		if (received < 0) {
+			perror("socket read");
+			return 1;
+		}
+		if (!received) {
+			fprintf(stderr, "Socket closed during terminal read\n");
+			return 1;
+		}
+		offset += received;
+		if (offset < size && warnings_enabled)
+			comm_terminal_timer_reset(&warning);
+	}
+	return 0;
+}
+
+static int rdma_read_data_deadline(void *data, struct perftest_comm *comm,
+		int size, struct comm_deadline *deadline)
+{
+	struct ibv_wc wc;
+
+	if (comm_poll_cq(comm->rdma_ctx->recv_cq, &wc,
+			 deadline, "RECV"))
+		return 1;
+	if (wc.status || !(wc.opcode & IBV_WC_RECV) ||
+	    wc.wr_id != SYNC_SPEC_ID) {
+		fprintf(stderr, "Bad wc status -- %d -- %d\n",
+			(int)wc.status, (int)wc.wr_id);
+		return 1;
+	}
+	memcpy(data, comm->rdma_ctx->buf[0], size);
+	if (post_one_recv_wqe(comm->rdma_ctx)) {
+		fprintf(stderr, "Couldn't post recv\n");
+		return 1;
+	}
+	return 0;
+}
+
+static int rdma_write_data_deadline(void *data, struct perftest_comm *comm,
+		int size, struct comm_deadline *deadline)
+{
+	struct ibv_send_wr wr;
+	struct ibv_send_wr *bad_wr;
+	struct ibv_sge list;
+	struct ibv_wc wc;
+
+	memcpy(comm->rdma_ctx->buf[0], data, size);
+	list.addr = (uintptr_t)comm->rdma_ctx->buf[0];
+	list.length = size;
+	list.lkey = comm->rdma_ctx->mr[0]->lkey;
+	memset(&wr, 0, sizeof(wr));
+	wr.wr_id = SYNC_SPEC_ID;
+	wr.sg_list = &list;
+	wr.num_sge = 1;
+	wr.opcode = IBV_WR_SEND;
+	wr.send_flags = IBV_SEND_SIGNALED;
+	if (ibv_post_send(comm->rdma_ctx->qp[0], &wr, &bad_wr)) {
+		fprintf(stderr, "Function ibv_post_send failed\n");
+		return 1;
+	}
+	if (comm_poll_cq(comm->rdma_ctx->send_cq, &wc,
+			 deadline, "SEND"))
+		return 1;
+	if (wc.status || wc.opcode != IBV_WC_SEND ||
+	    wc.wr_id != SYNC_SPEC_ID) {
+		fprintf(stderr, "Bad wc status %d\n", (int)wc.status);
+		return 1;
+	}
+	return 0;
+}
+
+/* Keep the length and every chunk within one negotiation deadline. */
+static int transfer_chunks(struct perftest_comm *comm, char *buf, size_t size,
+		bool send_data, struct comm_deadline *deadline)
+{
+	int fd = comm->rdma_params->sockfd;
+	int rdma = comm->rdma_params->use_rdma_cm ||
+		   comm->rdma_params->work_rdma_cm;
+	int rc;
+
+	while (size) {
+		int chunk = MIN(size, (size_t)KV_BUF_SIZE);
+
+		if (send_data && rdma)
+			rc = rdma_write_data_deadline(buf, comm, chunk,
+						      deadline);
+		else if (rdma)
+			rc = rdma_read_data_deadline(buf, comm, chunk,
+						     deadline);
+		else if (send_data)
+			rc = comm_socket_write(fd, buf, chunk, deadline);
+		else
+			rc = comm_socket_read(fd, buf, chunk, deadline);
+		if (rc)
+			return FAILURE;
+		buf += chunk;
+		size -= chunk;
+	}
+	return SUCCESS;
+}
+
+static int exchange_setup_data(struct perftest_comm *comm,
+		void *local, size_t tx_size, void *remote, size_t rx_size,
+		struct comm_deadline *deadline)
+{
+	if (comm->rdma_params->servername)
+		return transfer_chunks(comm, local, tx_size, true, deadline) ||
+		       transfer_chunks(comm, remote, rx_size, false, deadline);
+	return transfer_chunks(comm, remote, rx_size, false, deadline) ||
+	       transfer_chunks(comm, local, tx_size, true, deadline);
+}
+
+int ctx_xchg_data_chunked(struct perftest_comm *comm, void *my_data,
+		size_t my_size, void **out_rem_data, size_t *out_rem_size)
+{
+	struct comm_deadline deadline;
+	uint32_t my_len = htonl(my_size), rem_len;
+	size_t rem_size;
+	char *rem_buf;
+
+	if (comm_deadline_init(&deadline, COMM_EXCHANGE_TIMEOUT_SEC))
+		return FAILURE;
+	if (exchange_setup_data(comm, &my_len, sizeof(my_len),
+				&rem_len, sizeof(rem_len), &deadline))
+		return FAILURE;
+	rem_size = ntohl(rem_len);
+	rem_buf = malloc(rem_size + 1);
+	if (!rem_buf)
+		return FAILURE;
+
+	if (exchange_setup_data(comm, my_data, my_size, rem_buf, rem_size,
+				&deadline)) {
+		free(rem_buf);
+		return FAILURE;
+	}
+
+	rem_buf[rem_size] = '\0';
+	*out_rem_data = rem_buf;
+	*out_rem_size = rem_size;
+	return SUCCESS;
+}
+
+int ctx_xchg_data(struct perftest_comm *comm,
+		void *my_data, void *rem_data, int size)
+{
+	struct comm_deadline deadline;
+
+	if (comm_deadline_init(&deadline, COMM_EXCHANGE_TIMEOUT_SEC))
+		return 1;
+	return exchange_setup_data(comm, my_data, size, rem_data, size,
+				   &deadline);
+}
+
 
 /******************************************************************************
  *
@@ -1736,27 +2314,7 @@ int ctx_xchg_data_rdma( struct perftest_comm *comm,
 int rdma_read_data(void *data,
 		struct perftest_comm *comm, int size)
 {
-	struct ibv_wc wc;
-	int ne;
-
-	do {
-		ne = ibv_poll_cq(comm->rdma_ctx->recv_cq,1,&wc);
-	} while (ne == 0);
-
-	if (wc.status || !(wc.opcode & IBV_WC_RECV) || wc.wr_id != SYNC_SPEC_ID) {
-		//coverity[uninit_use_in_call]
-		fprintf(stderr, "Bad wc status -- %d -- %d \n",(int)wc.status,(int)wc.wr_id);
-		return 1;
-	}
-
-	memcpy(data,comm->rdma_ctx->buf[0], size);
-
-	if (post_one_recv_wqe(comm->rdma_ctx)) {
-		fprintf(stderr, "Couldn't post send \n");
-		return 1;
-	}
-
-	return 0;
+	return rdma_read_data_deadline(data, comm, size, NULL);
 }
 
 /******************************************************************************
@@ -1765,40 +2323,11 @@ int rdma_read_data(void *data,
 int rdma_write_data(void *data,
 		struct perftest_comm *comm, int size)
 {
-	struct ibv_send_wr wr;
-	struct ibv_send_wr *bad_wr;
-	struct ibv_sge list;
-	struct ibv_wc wc;
-	int ne;
-	memcpy(comm->rdma_ctx->buf[0],data,size);
+	struct comm_deadline deadline;
 
-	list.addr   = (uintptr_t)comm->rdma_ctx->buf[0];
-	list.length = size;
-	list.lkey   = comm->rdma_ctx->mr[0]->lkey;
-
-	wr.wr_id      = SYNC_SPEC_ID;
-	wr.sg_list    = &list;
-	wr.num_sge    = 1;
-	wr.opcode     = IBV_WR_SEND;
-	wr.send_flags = IBV_SEND_SIGNALED;
-	wr.next       = NULL;
-
-	if (ibv_post_send(comm->rdma_ctx->qp[0],&wr,&bad_wr)) {
-		fprintf(stderr, "Function ibv_post_send failed\n");
+	if (comm_deadline_init(&deadline, COMM_EXCHANGE_TIMEOUT_SEC))
 		return 1;
-	}
-
-	do {
-		ne = ibv_poll_cq(comm->rdma_ctx->send_cq, 1,&wc);
-	} while (ne == 0);
-
-	//coverity[uninit_use]
-	if (wc.status || wc.opcode != IBV_WC_SEND || wc.wr_id != SYNC_SPEC_ID) {
-		fprintf(stderr, " Bad wc status %d\n",(int)wc.status);
-		return 1;
-	}
-
-	return 0;
+	return rdma_write_data_deadline(data, comm, size, &deadline);
 }
 
 /******************************************************************************
@@ -1806,18 +2335,14 @@ int rdma_write_data(void *data,
  ******************************************************************************/
 int ethernet_write_data(struct perftest_comm *comm, char *msg, size_t size)
 {
-	size_t sent = 0;
-	while (sent < size) {
-		ssize_t n = write(comm->rdma_params->sockfd, msg + sent, size - sent);
-		if (n < 0) {
-			perror("ethernet_write_data");
-			return FAILURE;
-		}
-		if (n == 0) {
-			fprintf(stderr, "ethernet_write_data: peer closed connection\n");
-			return FAILURE;
-		}
-		sent += n;
+	struct comm_deadline deadline;
+
+	if (comm_deadline_init(&deadline, COMM_EXCHANGE_TIMEOUT_SEC))
+		return 1;
+	if (comm_socket_write(comm->rdma_params->sockfd, msg, size,
+			&deadline)) {
+		fprintf(stderr, "Couldn't send reports\n");
+		return 1;
 	}
 
 	return SUCCESS;
@@ -1828,18 +2353,9 @@ int ethernet_write_data(struct perftest_comm *comm, char *msg, size_t size)
  ******************************************************************************/
 int ethernet_read_data(struct perftest_comm *comm, char *recv_msg, size_t size)
 {
-	size_t got = 0;
-	while (got < size) {
-		ssize_t n = read(comm->rdma_params->sockfd, recv_msg + got, size - got);
-		if (n < 0) {
-			perror("ethernet_read_data");
-			return FAILURE;
-		}
-		if (n == 0) {
-			fprintf(stderr, "ethernet_read_data: peer closed connection\n");
-			return FAILURE;
-		}
-		got += n;
+	if (comm_socket_read(comm->rdma_params->sockfd, recv_msg, size, NULL)) {
+		fprintf(stderr, "ethernet_read_data: Couldn't read reports\n");
+		return 1;
 	}
 
 	return SUCCESS;
@@ -1848,9 +2364,9 @@ int ethernet_read_data(struct perftest_comm *comm, char *recv_msg, size_t size)
 /******************************************************************************
  *
  ******************************************************************************/
-int ctx_xchg_data( struct perftest_comm *comm,
-		void *my_data,
-		void *rem_data,int size)
+/* Report reads may span the entire test. Bound only the write. */
+static int exchange_report(struct perftest_comm *comm,
+			   void *my_data, void *rem_data, int size)
 {
 	if (comm->rdma_params->use_rdma_cm || comm->rdma_params->work_rdma_cm) {
 		if (ctx_xchg_data_rdma(comm,my_data,rem_data,size))
@@ -1888,45 +2404,54 @@ void xchg_bw_reports (struct perftest_comm *comm, struct bw_report_data *my_bw_r
 	temp.msgRate_avg_p2 = hton_double(my_bw_rep->msgRate_avg_p2);
 
 	/*******************Exchange Reports*******************/
-	if (ctx_xchg_data(comm, (void*) (&temp.size), (void*) (&rem_bw_rep->size), sizeof(unsigned long))) {
+	if (exchange_report(comm, &temp.size,
+			&rem_bw_rep->size, sizeof(unsigned long))) {
 		fprintf(stderr," Failed to exchange data between server and clients\n");
 		exit(1);
 	}
 
 	size = (remote_version >= 5.33) ? sizeof(uint64_t) : sizeof(int);
 
-	if (ctx_xchg_data(comm, (void*) (&temp.iters), (void*) (&rem_bw_rep->iters), size)) {
+	if (exchange_report(comm, &temp.iters,
+			&rem_bw_rep->iters, size)) {
 		fprintf(stderr," Failed to exchange data between server and clients\n");
 		exit(1);
 	}
-	if (ctx_xchg_data(comm, (void*) (&temp.bw_peak), (void*) (&rem_bw_rep->bw_peak), sizeof(double))) {
+	if (exchange_report(comm, &temp.bw_peak,
+			&rem_bw_rep->bw_peak, sizeof(double))) {
 		fprintf(stderr," Failed to exchange data between server and clients\n");
 		exit(1);
 	}
-	if (ctx_xchg_data(comm, (void*) (&temp.bw_avg), (void*) (&rem_bw_rep->bw_avg), sizeof(double))) {
+	if (exchange_report(comm, &temp.bw_avg,
+			&rem_bw_rep->bw_avg, sizeof(double))) {
 		fprintf(stderr," Failed to exchange data between server and clients\n");
 		exit(1);
 	}
-	if (ctx_xchg_data(comm, (void*) (&temp.msgRate_avg), (void*) (&rem_bw_rep->msgRate_avg), sizeof(double))) {
+	if (exchange_report(comm, &temp.msgRate_avg,
+			&rem_bw_rep->msgRate_avg, sizeof(double))) {
 		fprintf(stderr," Failed to exchange data between server and clients\n");
 		exit(1);
 	}
 
 	/*exchange data for report per port feature. should keep compatibility*/
 	if (comm->rdma_params->report_per_port) {
-		if (ctx_xchg_data(comm, (void*) (&temp.bw_avg_p1), (void*) (&rem_bw_rep->bw_avg_p1), sizeof(double))) {
+		if (exchange_report(comm, &temp.bw_avg_p1,
+				&rem_bw_rep->bw_avg_p1, sizeof(double))) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			exit(1);
 		}
-		if (ctx_xchg_data(comm, (void*) (&temp.msgRate_avg_p1), (void*) (&rem_bw_rep->msgRate_avg_p1), sizeof(double))) {
+		if (exchange_report(comm, &temp.msgRate_avg_p1,
+				&rem_bw_rep->msgRate_avg_p1, sizeof(double))) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			exit(1);
 		}
-		if (ctx_xchg_data(comm, (void*) (&temp.bw_avg_p2), (void*) (&rem_bw_rep->bw_avg_p2), sizeof(double))) {
+		if (exchange_report(comm, &temp.bw_avg_p2,
+				&rem_bw_rep->bw_avg_p2, sizeof(double))) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			exit(1);
 		}
-		if (ctx_xchg_data(comm, (void*) (&temp.msgRate_avg_p2), (void*) (&rem_bw_rep->msgRate_avg_p2), sizeof(double))) {
+		if (exchange_report(comm, &temp.msgRate_avg_p2,
+				&rem_bw_rep->msgRate_avg_p2, sizeof(double))) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			exit(1);
 		}
@@ -2033,7 +2558,9 @@ int ctx_close_connection(struct perftest_comm *comm,
 void exchange_versions(struct perftest_comm *user_comm, struct perftest_parameters *user_param)
 {
 	if (!user_param->dont_xchg_versions) {
-		if (ctx_xchg_data(user_comm,(void*)(&user_param->version),(void*)(&user_param->rem_version),sizeof(user_param->rem_version))) {
+		if (ctx_xchg_data(user_comm, &user_param->version,
+				&user_param->rem_version,
+				sizeof(user_param->rem_version))) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			exit(1);
 		}
@@ -2069,11 +2596,15 @@ void check_sys_data(struct perftest_comm *user_comm, struct perftest_parameters 
 	}
 
 	if (!user_param->dont_xchg_versions) {
-		if (ctx_xchg_data(user_comm,(void*)(&m_cycle_buffer),(void*)(&rem_cycle_buffer), sizeof(user_param->cycle_buffer))) {
+		if (ctx_xchg_data(user_comm, &m_cycle_buffer,
+				&rem_cycle_buffer,
+				sizeof(user_param->cycle_buffer))) {
 			fprintf(stderr," Failed to exchange Page Size data between server and client\n");
 			exit(1);
 		}
-		if (ctx_xchg_data(user_comm,(void*)(&m_cache_line_size),(void*)(&rem_cache_line_size), sizeof(user_param->cache_line_size))) {
+		if (ctx_xchg_data(user_comm, &m_cache_line_size,
+				&rem_cache_line_size,
+				sizeof(user_param->cache_line_size))) {
 			fprintf(stderr," Failed to exchange Cache Line Size data between server and client\n");
 			exit(1);
 		}
@@ -2118,7 +2649,8 @@ int check_mtu(struct ibv_context *context,struct perftest_parameters *user_param
 				/*fix a buffer overflow issue in ppc.*/
 				size_of_cur = (rem_vers >= 5.31) ? sizeof(char[2]) : sizeof(int);
 
-				if (ctx_xchg_data(user_comm,(void*)(cur),(void*)(rem),size_of_cur)) {
+				if (ctx_xchg_data(user_comm, cur, rem,
+						size_of_cur)) {
 					fprintf(stderr," Failed to exchange data between server and clients\n");
 					exit(1);
 				}

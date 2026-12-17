@@ -287,7 +287,8 @@ int main(int argc, char *argv[])
 			data_validation_start(&ctx, &user_param, NULL))
 			goto free_mem;
 
-		if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
+		if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
+					    &rem_dest[0])) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			goto destroy_context;
 		}
@@ -560,7 +561,8 @@ int main(int argc, char *argv[])
 
 	/* For half duplex write tests, server just waits for client to exit */
 	if (user_param.machine == CLIENT && user_param.verb == WRITE && !user_param.duplex) {
-		if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
+		if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
+					    &rem_dest[0])) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
 			goto destroy_context;
 		}

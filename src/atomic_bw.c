@@ -248,7 +248,8 @@ int main(int argc, char *argv[])
 			printf((user_param.cpu_util_data.enable ? RESULT_EXT_CPU_UTIL : RESULT_EXT));
 		}
 
-		if (ctx_hand_shake(&user_comm, &my_dest[0], &rem_dest[0])) {
+		if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
+					    &rem_dest[0])) {
 			fprintf(stderr, " Failed to exchange data between server and clients\n");
 			goto destroy_context;
 		}
@@ -365,7 +366,8 @@ int main(int argc, char *argv[])
 	/* For half duplex tests, server just waits for client to exit */
 	if (user_param.machine == CLIENT && !user_param.duplex) {
 
-		if (ctx_hand_shake(&user_comm, &my_dest[0], &rem_dest[0])) {
+		if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
+					    &rem_dest[0])) {
 			fprintf(stderr, " Failed to exchange data between server and clients\n");
 			goto free_mem;
 		}
