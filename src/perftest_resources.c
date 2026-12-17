@@ -5906,6 +5906,243 @@ cleaning:
 /******************************************************************************
  *
  ******************************************************************************/
+struct infinite_recv_state {
+	uint64_t received;
+	uint64_t reposted;
+	uint32_t credit_sent;
+	int credit_pending;
+};
+
+int run_iter_bw_bi_infinitely(struct pingpong_context *ctx,
+			     struct perftest_parameters *user_param)
+{
+	struct infinite_recv_state *recv_state;
+	struct ibv_recv_wr *bad_recv;
+	struct ibv_send_wr *bad_send;
+	struct ibv_wc *wc;
+	pthread_t print_thread;
+	int report_thread = 0;
+	int num_qps = user_param->num_of_qps;
+	int batch = user_param->cqe_poll;
+	int index = 0;
+	int i, ne, qp_index;
+	int result = FAILURE;
+	int before_first_rx = user_param->machine == SERVER;
+	int credit_interval = MAX(ctx->credit_cnt, 1);
+	int repost, err, flush_credit;
+	uint64_t outstanding;
+	uint64_t recv_size = SIZE(user_param->connection_type, user_param->size,
+				 !(int)user_param->machine);
+	uint32_t window;
+	bool verify_imm_data = user_param->verb == SEND_IMM &&
+			       IMM_DATA_VERIFIABLE(user_param);
+	uint32_t expected_imm_data = htobe32(DEF_IMM);
+
+	/* SRQ WR IDs identify buffers, not the connection consuming them. */
+	if (ctx->send_rcredit && user_param->use_srq) {
+		fprintf(stderr, "Infinite duplex SEND cannot use iWARP SRQ\n");
+		return FAILURE;
+	}
+	if (!ctx->rposted) {
+		fprintf(stderr, "Infinite duplex SEND needs posted receives\n");
+		return FAILURE;
+	}
+	if (ctx->send_rcredit && user_param->post_list > ctx->rposted) {
+		fprintf(stderr, "SEND post list exceeds receive depth\n");
+		return FAILURE;
+	}
+	if (user_param->use_xrc || user_param->connection_type == DC)
+		num_qps /= 2;
+
+#ifdef HAVE_IBV_WR_API
+	ctx_post_send_work_request_func_pointer(ctx, user_param);
+#endif
+	ALLOCATE(wc, struct ibv_wc, batch);
+	ALLOCATE(recv_state, struct infinite_recv_state,
+		 user_param->num_of_qps);
+	memset(recv_state, 0,
+	       sizeof(*recv_state) * user_param->num_of_qps);
+
+	duration_param = user_param;
+	user_param->iters = 0;
+	user_param->last_iters = 0;
+	user_param->tposted[0] = get_cycles();
+	atomic_store(&bw_report_stop, 0);
+	if (pthread_create(&print_thread, NULL, handle_signal_print_thread,
+			   &user_param->duration)) {
+		fprintf(stderr, "Failed to start bandwidth reporting thread\n");
+		goto cleaning;
+	}
+	report_thread = 1;
+	signal(SIGINT, handle_sigint);
+
+	while (!sigint_flag) {
+		struct infinite_recv_state *state;
+
+		ne = ibv_poll_cq(ctx->recv_cq, batch, wc);
+		if (ne < 0) {
+			fprintf(stderr, "Failed to poll receive CQ\n");
+			goto cleaning;
+		}
+		for (i = 0; i < ne; i++) {
+			struct ibv_recv_wr *recv_wr, *last_wr, *next_wr;
+
+			qp_index = get_wr_id_qp_index(wc[i].wr_id);
+			state = &recv_state[qp_index];
+			if (wc[i].status != IBV_WC_SUCCESS) {
+				NOTIFY_COMP_ERROR_RECV(wc[i], state->received);
+				goto cleaning;
+			}
+			if (user_param->verb == SEND_IMM) {
+				if (!(wc[i].wc_flags & IBV_WC_WITH_IMM)) {
+					NOTIFY_COMP_FLAGS_MISMATCH_RECV(
+						wc[i], IBV_WC_WITH_IMM,
+						state->received);
+					goto cleaning;
+				}
+				if (verify_imm_data &&
+				    wc[i].imm_data != expected_imm_data) {
+					NOTIFY_COMP_IMM_MISMATCH_RECV(
+						wc[i], expected_imm_data,
+						state->received);
+					goto cleaning;
+				}
+			}
+			before_first_rx = 0;
+			state->received++;
+			/* SEND's report factor is one: count actual RX + TX. */
+			user_param->iters++;
+			repost = state->received - state->reposted;
+			window = state->received - state->credit_sent;
+			flush_credit = ctx->send_rcredit &&
+				window + user_param->post_list > ctx->rposted;
+			if (repost < user_param->recv_post_list &&
+			    !flush_credit)
+				continue;
+
+			/* Flush a partial list if waiting for a full list would
+			 * leave the peer unable to post its next SEND batch.
+			 */
+			recv_wr = ctx->rwr +
+				  qp_index * user_param->recv_post_list;
+			last_wr = &recv_wr[repost - 1];
+			next_wr = last_wr->next;
+			last_wr->next = NULL;
+			if (user_param->use_srq) {
+				err = ibv_post_srq_recv(ctx->srq, recv_wr,
+						     &bad_recv);
+			} else {
+				err = ibv_post_recv(ctx->qp[qp_index],
+						 recv_wr, &bad_recv);
+			}
+			last_wr->next = next_wr;
+			if (err) {
+				fprintf(stderr, "Failed to replenish QP %d\n",
+					qp_index);
+				goto cleaning;
+			}
+			if (user_param->recv_post_list == 1 &&
+			    recv_size <= ctx->cycle_buffer / 2) {
+				recv_wr = &ctx->rwr[get_wr_index(wc[i].wr_id)];
+				increase_loc_addr(
+					recv_wr->sg_list,
+					user_param->size,
+					ctx->rposted + state->reposted,
+					ctx->rx_buffer_addr[qp_index],
+					user_param->connection_type,
+					ctx->cache_line_size,
+					ctx->cycle_buffer);
+			}
+			state->reposted += repost;
+		}
+
+		ne = ibv_poll_cq(ctx->send_cq, batch, wc);
+		if (ne < 0) {
+			fprintf(stderr, "Failed to poll send CQ\n");
+			goto cleaning;
+		}
+		for (i = 0; i < ne; i++) {
+			qp_index = get_wr_id_qp_index(wc[i].wr_id);
+			if (wc[i].status != IBV_WC_SUCCESS) {
+				NOTIFY_COMP_ERROR_SEND(wc[i],
+					ctx->scnt[qp_index],
+					ctx->ccnt[qp_index]);
+				goto cleaning;
+			}
+			if (ctx->send_rcredit &&
+			    wc[i].opcode == IBV_WC_RDMA_WRITE) {
+				recv_state[qp_index].credit_pending = 0;
+				continue;
+			}
+			ctx->ccnt[qp_index] += user_param->cq_mod;
+			user_param->iters += user_param->cq_mod;
+		}
+
+		/* One posting batch per turn bounds the gap between RX polls,
+		 * independently of QP count and send-queue depth.
+		 */
+		state = &recv_state[index];
+		outstanding = ctx->scnt[index] - ctx->ccnt[index] +
+			      state->credit_pending;
+		window = state->received - state->credit_sent;
+		flush_credit = window + user_param->post_list > ctx->rposted;
+		if (ctx->send_rcredit && !state->credit_pending &&
+		    (uint32_t)state->reposted != state->credit_sent &&
+		    ((uint32_t)(state->reposted - state->credit_sent) >=
+		     credit_interval || flush_credit) &&
+		    outstanding < user_param->tx_depth) {
+			/* Keep the buffer until the credit WRITE completes. */
+			ctx->ctrl_buf[index] = (uint32_t)state->reposted;
+			if (ibv_post_send(ctx->qp[index], &ctx->ctrl_wr[index],
+					  &bad_send)) {
+				fprintf(stderr, "Failed to send credit\n");
+				goto cleaning;
+			}
+			state->credit_sent = (uint32_t)state->reposted;
+			state->credit_pending = 1;
+			outstanding++;
+		}
+
+		if (before_first_rx || outstanding + user_param->post_list >
+		    user_param->tx_depth)
+			goto next_qp;
+		if (ctx->send_rcredit) {
+			window = ctx->scnt[index] + user_param->post_list -
+				 ctx->credit_buf[index];
+			/* Allow a full RQ, including replenished buffers. */
+			if (window > ctx->rposted)
+				goto next_qp;
+		}
+		if (user_param->post_list == 1) {
+			if ((ctx->scnt[index] + 1) % user_param->cq_mod == 0)
+				ctx->wr[index].send_flags |= IBV_SEND_SIGNALED;
+			else
+				ctx->wr[index].send_flags &= ~IBV_SEND_SIGNALED;
+		}
+		if (post_send_method(ctx, index, user_param)) {
+			fprintf(stderr, "SEND failed on QP %d\n", index);
+			goto cleaning;
+		}
+		if (user_param->post_list == 1 &&
+		    user_param->size <= ctx->cycle_buffer / 2)
+			increase_loc_addr(ctx->wr[index].sg_list,
+				user_param->size,
+				ctx->scnt[index], ctx->my_addr[index], 0,
+				ctx->cache_line_size, ctx->cycle_buffer);
+		ctx->scnt[index] += user_param->post_list;
+next_qp:
+		if (++index == num_qps)
+			index = 0;
+	}
+	result = SUCCESS;
+cleaning:
+	if (report_thread)
+		stop_bw_report_thread(print_thread);
+	free(recv_state);
+	free(wc);
+	return result;
+}
+
 int run_iter_bw_infinitely_server(struct pingpong_context *ctx, struct perftest_parameters *user_param)
 {
 	int 			i,ne;

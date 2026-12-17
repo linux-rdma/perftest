@@ -2085,10 +2085,12 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
-		if (user_param->duplex && has_recv_comp(user_param->verb)) {
+		if (user_param->duplex &&
+		    (user_param->verb == WRITE_IMM ||
+		     user_param->connection_type == RawEth)) {
 			printf(RESULT_LINE);
-			fprintf(stderr," run_infinitely mode is not supported in SEND, SEND_IMM or WRITE_IMM "
-					"Bidirectional BW test\n");
+			fprintf(stderr, "Infinite bidirectional mode does not "
+				"support WRITE_IMM or Raw Ethernet\n");
 			exit(1);
 		}
 		if (user_param->rate_limit_type != DISABLE_RATE_LIMIT) {
