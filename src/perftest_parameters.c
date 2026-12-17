@@ -1496,7 +1496,15 @@ static int host_validation_runtime_supported(void)
  ******************************************************************************/
 static void force_dependecies(struct perftest_parameters *user_param)
 {
+	int auto_disable_cq_mod;
 	int rx_depth_rounded_up = 0;
+
+	auto_disable_cq_mod =
+		user_param->size > MSG_SIZE_CQ_MOD_LIMIT &&
+		user_param->connection_type != UD &&
+		user_param->test_method != RUN_ALL &&
+		!user_param->use_event;
+
 	/*Additional configuration and assignments.*/
 	if (user_param->verb == WRITE) {
 		user_param->rx_depth = DEF_RX_RDMA;
@@ -1530,10 +1538,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	 * we don't disable cq_mod for use_event, because having a lot of processes with use_event leads
 	 *     to bugs (probably due to issues with events processing, thus we have less events)
 	 */
-	if (user_param->size > MSG_SIZE_CQ_MOD_LIMIT &&
-		user_param->connection_type != UD &&
-		user_param->test_method != RUN_ALL &&
-		!user_param->use_event)
+	if (auto_disable_cq_mod)
 	{
 		if (!user_param->req_cq_mod) // user didn't request any cq_mod
 		{
@@ -1542,8 +1547,16 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		else if (user_param->cq_mod > DISABLED_CQ_MOD_VALUE)
 		{
 			printf(RESULT_LINE);
-			printf("Warning: Large message requested and CQ moderation enabled\n");
-			printf("Warning: It can lead to inaccurate results\n");
+			if (user_param->verb == READ &&
+			    user_param->tst == BW &&
+			    user_param->test_type == DURATION) {
+				printf("Note: Measurement includes CQ "
+				       "alignment and drain time\n");
+			} else {
+				printf("Warning: Large message requested "
+				       "and CQ moderation enabled\n");
+				printf("Warning: Results may be inaccurate\n");
+			}
 		}
 	}
 
@@ -1825,7 +1838,8 @@ static void force_dependecies(struct perftest_parameters *user_param)
 					user_param->post_list, user_param->tx_depth);
 				exit(1);
 			}
-			if (!user_param->req_cq_mod)
+			if (!user_param->req_cq_mod &&
+			    !auto_disable_cq_mod)
 			{
 				user_param->cq_mod = user_param->post_list;
 				printf(RESULT_LINE);

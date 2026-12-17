@@ -4801,6 +4801,7 @@ cleaning:
 int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	int 			ne,qp_index,warmindex,warmupsession;
+	int			warmup_cqe_credit;
 	int 			err = 0;
 	struct ibv_wc 		wc;
 	struct ibv_wc 		*wc_for_cleaning = NULL;
@@ -4812,6 +4813,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 		num_of_qps /= 2;
 
 	warmupsession = (user_param->post_list == 1) ? user_param->tx_depth : user_param->post_list;
+	warmup_cqe_credit = user_param->post_list == 1 ?
+			    1 : user_param->cq_mod;
 	ALLOCATE(wc_for_cleaning,struct ibv_wc,user_param->tx_depth);
 
 #ifdef HAVE_IBV_WR_API
@@ -4855,7 +4858,7 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 					goto cleaning;
 				}
 
-				warmindex -= user_param->post_list;
+				warmindex -= warmup_cqe_credit;
 
 			} else if (ne < 0) {
 				return_value = FAILURE;
@@ -4868,6 +4871,52 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 cleaning:
 	free(wc_for_cleaning);
 	return return_value;
+}
+
+enum duration_epoch_phase {
+	EPOCH_WARMUP,
+	EPOCH_WARMUP_CLOSE,
+	EPOCH_WARMUP_DRAIN,
+	EPOCH_SAMPLE,
+	EPOCH_SAMPLE_CLOSE,
+	EPOCH_SAMPLE_DRAIN,
+	EPOCH_COOLDOWN,
+	EPOCH_DONE,
+};
+
+static int set_duration_deadline(struct timespec *deadline, int seconds)
+{
+	if (clock_gettime(CLOCK_MONOTONIC, deadline))
+		return FAILURE;
+
+	deadline->tv_sec += seconds;
+	return SUCCESS;
+}
+
+static int check_deadline(const struct timespec *deadline)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return -1;
+
+	if (now.tv_sec != deadline->tv_sec)
+		return now.tv_sec > deadline->tv_sec;
+
+	return now.tv_nsec >= deadline->tv_nsec;
+}
+
+static int check_cq_mod_alignment(struct pingpong_context *ctx,
+				  int num_of_qps, int cq_mod)
+{
+	int index;
+
+	for (index = 0; index < num_of_qps; index++) {
+		if (ctx->scnt[index] % cq_mod)
+			return 0;
+	}
+
+	return 1;
 }
 
 /******************************************************************************
@@ -4898,6 +4947,13 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	int			send_flows_index = 0;
 	int			address_offset = 0;
 	int			flows_burst_iter = 0;
+	int			duration_epoch;
+	int			deadline_status;
+	int			sample_duration;
+	uint64_t		sample_start_scnt = 0;
+	uint64_t		sample_end_scnt = 0;
+	struct timespec		duration_deadline;
+	enum duration_epoch_phase duration_phase = EPOCH_DONE;
 
 	struct dyn_poll_ctx *dyn_ctx = init_dyn_poll_ctx(user_param);
 	if (!dyn_ctx) {
@@ -4911,7 +4967,38 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	#endif
 
 	ALLOCATE(wc ,struct ibv_wc ,dyn_ctx->config.max);
-	if (user_param->test_type == DURATION) {
+	/*
+	 * A moderated CQE credits multiple WRs. Use drained, CQ-aligned
+	 * boundaries so one CQE cannot straddle two duration phases.
+	 */
+	duration_epoch = user_param->test_type == DURATION &&
+			 user_param->verb == READ && user_param->cq_mod > 1;
+	sample_duration = user_param->duration - 2 * user_param->margin;
+
+	if (duration_epoch) {
+		user_param->iters = 0;
+		user_param->state = START_STATE;
+		if (user_param->margin > 0) {
+			duration_phase = EPOCH_WARMUP;
+			if (set_duration_deadline(&duration_deadline,
+						  user_param->margin)) {
+				perror("clock_gettime");
+				return_value = FAILURE;
+				goto cleaning;
+			}
+		} else {
+			duration_phase = EPOCH_SAMPLE;
+			user_param->state = SAMPLE_STATE;
+			get_cpu_stats(user_param, 1);
+			user_param->tposted[0] = get_cycles();
+			if (set_duration_deadline(&duration_deadline,
+						  sample_duration)) {
+				perror("clock_gettime");
+				return_value = FAILURE;
+				goto cleaning;
+			}
+		}
+	} else if (user_param->test_type == DURATION) {
 		duration_param=user_param;
 		duration_param->state = START_STATE;
 		signal(SIGALRM, catch_alarm);
@@ -4929,7 +5016,8 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	/* Will be 0, in case of Duration (look at force_dependencies or in the exp above). */
 	tot_iters = (uint64_t)user_param->iters*num_of_qps;
 
-	if (user_param->test_type == DURATION && user_param->state != START_STATE && user_param->margin > 0) {
+	if (!duration_epoch && user_param->test_type == DURATION &&
+	    user_param->state != START_STATE && user_param->margin > 0) {
 		fprintf(stderr, "Failed: margin is not long enough (taking samples before warmup ends)\n");
 		fprintf(stderr, "Please increase margin or decrease tx_depth\n");
 		return_value = FAILURE;
@@ -4972,6 +5060,86 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	while (totscnt < tot_iters  || totccnt < tot_iters ||
 		(user_param->test_type == DURATION && user_param->state != END_STATE) ) {
 
+		if (duration_epoch) {
+			if (duration_phase == EPOCH_COOLDOWN) {
+				deadline_status =
+					check_deadline(&duration_deadline);
+				if (deadline_status < 0) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				if (deadline_status) {
+					user_param->state = END_STATE;
+					break;
+				}
+			} else if (duration_phase == EPOCH_WARMUP ||
+				   duration_phase == EPOCH_SAMPLE) {
+				deadline_status =
+					check_deadline(&duration_deadline);
+				if (deadline_status < 0) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				if (deadline_status) {
+					duration_phase =
+						duration_phase ==
+						EPOCH_WARMUP ?
+						EPOCH_WARMUP_CLOSE :
+						EPOCH_SAMPLE_CLOSE;
+				}
+			}
+
+			if (duration_phase == EPOCH_WARMUP_CLOSE &&
+			    check_cq_mod_alignment(ctx, num_of_qps,
+						   user_param->cq_mod))
+				duration_phase = EPOCH_WARMUP_DRAIN;
+
+			if (duration_phase == EPOCH_SAMPLE_CLOSE &&
+			    check_cq_mod_alignment(ctx, num_of_qps,
+						   user_param->cq_mod)) {
+				sample_end_scnt = totscnt;
+				duration_phase = EPOCH_SAMPLE_DRAIN;
+			}
+
+			if (duration_phase == EPOCH_WARMUP_DRAIN &&
+			    totccnt == totscnt) {
+				sample_start_scnt = totscnt;
+				user_param->iters_per_port[0] = 0;
+				user_param->iters_per_port[1] = 0;
+				user_param->state = SAMPLE_STATE;
+				get_cpu_stats(user_param, 1);
+				user_param->tposted[0] = get_cycles();
+				if (set_duration_deadline(&duration_deadline,
+							  sample_duration)) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				duration_phase = EPOCH_SAMPLE;
+			}
+
+			if (duration_phase == EPOCH_SAMPLE_DRAIN &&
+			    totccnt == sample_end_scnt) {
+				user_param->iters =
+					sample_end_scnt - sample_start_scnt;
+				user_param->tcompleted[0] = get_cycles();
+				get_cpu_stats(user_param, 2);
+				user_param->state = STOP_SAMPLE_STATE;
+				if (!user_param->margin) {
+					user_param->state = END_STATE;
+					break;
+				}
+				if (set_duration_deadline(&duration_deadline,
+							  user_param->margin)) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				duration_phase = EPOCH_COOLDOWN;
+			}
+		}
 		/* main loop to run over all the qps and post each time n messages */
 		for (index =0 ; index < num_of_qps ; index++) {
 			if (user_param->rate_limit_type == SW_RATE_LIMIT && is_sending_burst == 0) {
@@ -4986,6 +5154,39 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 			while ((ctx->scnt[index] < user_param->iters || user_param->test_type == DURATION) &&
 					(ctx->scnt[index] + user_param->post_list) <= (user_param->tx_depth + ctx->ccnt[index]) &&
 					!((user_param->rate_limit_type == SW_RATE_LIMIT ) && is_sending_burst == 0)) {
+				if (duration_epoch &&
+				    (duration_phase == EPOCH_WARMUP ||
+				     duration_phase == EPOCH_SAMPLE)) {
+					deadline_status = check_deadline(
+						&duration_deadline);
+					if (deadline_status < 0) {
+						perror("clock_gettime");
+						return_value = FAILURE;
+						goto cleaning;
+					}
+					if (deadline_status) {
+						duration_phase =
+							duration_phase ==
+							EPOCH_WARMUP ?
+							EPOCH_WARMUP_CLOSE :
+							EPOCH_SAMPLE_CLOSE;
+					}
+				}
+
+				if (duration_epoch &&
+				    ((duration_phase ==
+				      EPOCH_WARMUP_CLOSE ||
+				      duration_phase ==
+				      EPOCH_SAMPLE_CLOSE) &&
+				     !(ctx->scnt[index] % user_param->cq_mod)))
+					break;
+
+				if (duration_epoch &&
+				    (duration_phase ==
+				     EPOCH_WARMUP_DRAIN ||
+				     duration_phase ==
+				     EPOCH_SAMPLE_DRAIN))
+					break;
 
 				if (ctx->send_rcredit) {
 					uint32_t swindow = ctx->scnt[index] + user_param->post_list - ctx->credit_buf[index];
@@ -5038,6 +5239,13 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 
 			ctx->scnt[index] += user_param->post_list;
 			totscnt += user_param->post_list;
+			if (duration_epoch && user_param->report_per_port &&
+			    (duration_phase == EPOCH_SAMPLE ||
+			     duration_phase == EPOCH_SAMPLE_CLOSE)) {
+				user_param->iters_per_port[
+					user_param->port_by_qp[index]] +=
+					user_param->post_list;
+			}
 
 				/* ask for completion on this wr */
 				if (user_param->post_list == 1 &&
@@ -5097,7 +5305,11 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 								user_param->tcompleted[totccnt-1] = get_cycles();
 						}
 
-						if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE) {
+						if (!duration_epoch &&
+						    user_param->test_type ==
+							DURATION &&
+						    user_param->state ==
+							SAMPLE_STATE) {
 							if (user_param->report_per_port) {
 								user_param->iters_per_port[user_param->port_by_qp[qp_index]] += user_param->cq_mod;
 							}
