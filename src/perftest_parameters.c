@@ -741,6 +741,25 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf("        Factor=10^9/(2^20*8)=119.2; MiB=Gb_result * factor; Gb=MiB_result / factor\n");
 
 		if (connection_type != RawEth) {
+			printf("      --qp-histogram ");
+			printf(" Report per-QP work distribution for complete "
+				"Duration windows\n");
+			printf("      "
+				"--qp-histogram-interval-ms=<milliseconds> ");
+			printf(" Window size (default: %d, minimum: %d)\n",
+			       DEF_QP_HISTOGRAM_INTERVAL_MS,
+			       MIN_QP_HISTOGRAM_INTERVAL_MS);
+			printf("      --qp-histogram-core=<cpu> ");
+			printf(" Pin the histogram reporter thread to a CPU\n");
+			printf("      --qp-histogram-full ");
+			printf(" Print every QP instead of compact output for "
+				"large QP counts\n");
+			printf("      --qp-histogram-file=<file> ");
+			printf(" Also write complete histogram windows as "
+				"NDJSON\n");
+		}
+
+		if (connection_type != RawEth) {
 			printf("      --report-per-port ");
 			printf(" Report BW data on both ports when running Dualport and Duration mode\n");
 		}
@@ -1181,6 +1200,11 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cpu_util			= 0;
 	user_param->out_json			= 0;
 	user_param->out_json_file_name = strdup(DEFAULT_JSON_FILE_NAME);
+	user_param->qp_histogram		= OFF;
+	user_param->qp_histogram_interval_ms = DEF_QP_HISTOGRAM_INTERVAL_MS;
+	user_param->qp_histogram_core		= -1;
+	user_param->qp_histogram_full		= OFF;
+	user_param->qp_histogram_file		= NULL;
 	user_param->cpu_util_data.enable	= 0;
 	user_param->retry_count			= DEF_RETRY_COUNT;
 	user_param->dont_xchg_versions		= 0;
@@ -2414,6 +2438,89 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		user_param->margin = user_param->duration / 4;
 	}
 
+	if (user_param->qp_histogram) {
+		cpu_set_t allowed_cpus;
+		long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+		long long sample_ms =
+			(long long)(user_param->duration - 2 *
+				user_param->margin) * 1000;
+
+		if (user_param->tst != BW ||
+		    user_param->test_type != DURATION ||
+		    user_param->test_method != RUN_REGULAR) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram is supported only by "
+				"regular Duration bandwidth tests\n");
+			exit(1);
+		}
+		if (user_param->connection_type == RawEth ||
+		    user_param->connection_type == DC ||
+		    user_param->connection_type == XRC || user_param->use_xrc) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram does not support Raw "
+				"Ethernet, DC, or XRC\n");
+			exit(1);
+		}
+		if (user_param->data_validation) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram does not support data "
+				"validation\n");
+			exit(1);
+		}
+		if (user_param->use_event) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram currently supports "
+				"polling mode only\n");
+			exit(1);
+		}
+		if (user_param->qp_histogram_interval_ms <
+		    MIN_QP_HISTOGRAM_INTERVAL_MS) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram interval must be at "
+				"least %d ms\n",
+				MIN_QP_HISTOGRAM_INTERVAL_MS);
+			exit(1);
+		}
+		if (sample_ms <= 0 ||
+		    user_param->qp_histogram_interval_ms >
+			(unsigned long long)sample_ms) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram interval must fit in the "
+				"sampled Duration window (%lld ms)\n",
+				sample_ms);
+			exit(1);
+		}
+		if (user_param->qp_histogram_core >= 0 &&
+		    (online_cpus <= 0 || user_param->qp_histogram_core >=
+			online_cpus)) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram CPU %d is outside the "
+				"online CPU range\n",
+				user_param->qp_histogram_core);
+			exit(1);
+		}
+		if (user_param->qp_histogram_core >= 0 &&
+		    (sched_getaffinity(0, sizeof(allowed_cpus),
+			&allowed_cpus) ||
+		     !CPU_ISSET(user_param->qp_histogram_core,
+			&allowed_cpus))) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram CPU %d is not allowed "
+				"for this process\n",
+				user_param->qp_histogram_core);
+			exit(1);
+		}
+		if (user_param->qp_histogram_file && user_param->out_json &&
+		    user_param->out_json_file_name &&
+		    !strcmp(user_param->qp_histogram_file,
+			    user_param->out_json_file_name)) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "QP histogram and regular JSON output "
+				"must use different files\n");
+			exit(1);
+		}
+	}
+
 	if (user_param->use_null_mr && !(user_param->verb == WRITE || user_param->verb == WRITE_IMM || user_param->verb == READ)) {
 		printf(RESULT_LINE);
 		fprintf(stderr, "Perftest supports using a null memory region with write/read verbs only\n");
@@ -3286,6 +3393,7 @@ void set_raw_eth_parameters(struct perftest_parameters *user_param)
 int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 {
 	int c,size_len;
+	int qp_histogram_aux_given = 0;
 	int size_factor = 1;
 	static int run_inf_flag = 0;
 	static int report_fmt_flag = 0;
@@ -3304,6 +3412,11 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int cpu_util_flag = 0;
 	static int out_json_flag = 0;
 	static int out_json_file_flag = 0;
+	static int qp_histogram_flag = 0;
+	static int qp_histogram_interval_flag = 0;
+	static int qp_histogram_core_flag = 0;
+	static int qp_histogram_full_flag = 0;
+	static int qp_histogram_file_flag = 0;
 	static int latency_gap_flag = 0;
 	static int flow_label_flag = 0;
 	static int retry_count_flag = 0;
@@ -3517,6 +3630,16 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "cpu_util",		.has_arg = 0, .flag = &cpu_util_flag, .val = 1},
 			{ .name = "out_json",		.has_arg = 0, .flag = &out_json_flag, .val = 1},
 			{ .name = "out_json_file",	.has_arg = 1, .flag = &out_json_file_flag, .val = 1},
+			{ .name = "qp-histogram",	.has_arg = 0, .flag =
+				&qp_histogram_flag, .val = 1},
+			{ .name = "qp-histogram-interval-ms", .has_arg = 1,
+				.flag = &qp_histogram_interval_flag, .val = 1},
+			{ .name = "qp-histogram-core", .has_arg = 1, .flag =
+				&qp_histogram_core_flag, .val = 1},
+			{ .name = "qp-histogram-full", .has_arg = 0, .flag =
+				&qp_histogram_full_flag, .val = 1},
+			{ .name = "qp-histogram-file", .has_arg = 1, .flag =
+				&qp_histogram_file_flag, .val = 1},
 			{ .name = "latency_gap",	.has_arg = 1, .flag = &latency_gap_flag, .val = 1},
 			{ .name = "flow_label",		.has_arg = 1, .flag = &flow_label_flag, .val = 1},
 			{ .name = "retry_count",	.has_arg = 1, .flag = &retry_count_flag, .val = 1},
@@ -4256,6 +4379,28 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					user_param->out_json_file_name = strdup(optarg);
 					out_json_file_flag = 0;
 				}
+				if (qp_histogram_interval_flag) {
+					CHECK_VALUE_POSITIVE(
+					user_param->qp_histogram_interval_ms,
+					    unsigned int, "Histogram interval",
+					    not_int_ptr);
+					qp_histogram_interval_flag = 0;
+					qp_histogram_aux_given = 1;
+				}
+				if (qp_histogram_core_flag) {
+					CHECK_VALUE_NON_NEGATIVE(
+						user_param->qp_histogram_core,
+						int, "QP histogram CPU",
+							 not_int_ptr);
+					qp_histogram_core_flag = 0;
+					qp_histogram_aux_given = 1;
+				}
+				if (qp_histogram_file_flag) {
+					user_param->qp_histogram_file =
+						strdup(optarg);
+					qp_histogram_file_flag = 0;
+					qp_histogram_aux_given = 1;
+				}
 				if (mmap_offset_flag) {
 					CHECK_VALUE(user_param->mmap_offset,unsigned long,"mmap offset",not_int_ptr);
 					mmap_offset_flag = 0;
@@ -4644,6 +4789,23 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 		user_param->out_json = 1;
 	}
 
+	if (qp_histogram_flag) {
+		user_param->qp_histogram = ON;
+		qp_histogram_flag = 0;
+	}
+
+	if (qp_histogram_full_flag) {
+		user_param->qp_histogram_full = ON;
+		qp_histogram_full_flag = 0;
+		qp_histogram_aux_given = 1;
+	}
+
+	if (qp_histogram_aux_given && !user_param->qp_histogram) {
+		fprintf(stderr,
+			"QP histogram options require --qp-histogram\n");
+		return FAILURE;
+	}
+
 	if (report_per_port_flag) {
 		user_param->report_per_port = 1;
 	}
@@ -4812,6 +4974,11 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			user_param->machine = CLIENT;
 		else
 			user_param->machine = SERVER;
+	}
+	if (user_param->connection_type == RawEth && user_param->qp_histogram) {
+		fprintf(stderr, "QP histogram is not supported for Raw "
+			"Ethernet tests\n");
+		return FAILURE;
 	}
 	set_raw_eth_parameters(user_param);
 	force_dependecies(user_param);
