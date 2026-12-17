@@ -119,14 +119,6 @@ int strverscmp (const char *s1, const char *s2)
 static const char *sideArray[]  = {"local", "remote"};
 static const char *gidArray[]   = {"GID"  , "MGID"};
 
-struct comm_deadline {
-	struct timespec warning;
-	struct timespec expires;
-	unsigned int timeout_seconds;
-	int warning_enabled;
-	int enabled;
-};
-
 static int comm_deadline_init(struct comm_deadline *deadline,
 		unsigned int timeout_seconds);
 static int comm_timespec_remaining_ms(const struct timespec *expires);
@@ -2058,6 +2050,63 @@ static int comm_wait_socket(int fd, short events,
 	}
 }
 
+static int rdma_cm_get_event_timeout(struct rdma_event_channel *channel,
+		struct rdma_cm_event **event, struct comm_deadline *deadline,
+		const char *operation)
+{
+	struct pollfd pollfd;
+	int remaining;
+	int warning;
+	int ret;
+
+	pollfd.fd = channel->fd;
+	pollfd.events = POLLIN;
+	for (;;) {
+		remaining = comm_deadline_next_ms(deadline);
+		if (remaining == -2)
+			return 1;
+		if (!remaining && !comm_deadline_remaining_ms(deadline)) {
+			fprintf(stderr, "Timeout waiting for %s\n", operation);
+			return 1;
+		}
+		ret = poll(&pollfd, 1, remaining);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret < 0) {
+			perror("poll");
+			return 1;
+		}
+		if (!ret) {
+			warning = comm_deadline_warning_due(deadline);
+			if (warning < 0)
+				return 1;
+			if (warning) {
+				fprintf(stderr, "Still waiting for RDMA CM %s "
+					"event after %u min; timeout is "
+					"%u min.\n", operation,
+					COMM_EXCHANGE_WARNING_SEC / 60,
+					deadline->timeout_seconds / 60);
+				continue;
+			}
+			fprintf(stderr, "Timeout waiting for "
+				"RDMA CM %s event\n", operation);
+			return 1;
+		}
+		if (pollfd.revents & POLLIN)
+			break;
+		fprintf(stderr, "RDMA CM %s event wait failed, revents %#x\n",
+			operation, pollfd.revents);
+		return 1;
+	}
+
+	if (rdma_get_cm_event(channel, event)) {
+		fprintf(stderr, "rdma_get_cm_event failed\n");
+		return 1;
+	}
+
+	return 0;
+}
+
 static int comm_socket_write(int fd, const void *buffer, size_t size,
 		struct comm_deadline *deadline)
 {
@@ -2866,7 +2915,7 @@ error:
 int rdma_cm_initialize_ud_connection_parameters(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param)
 {
-	int rc = SUCCESS, connection_index, needed, cqes;
+	int rc = SUCCESS, connection_index, needed;
 	char error_message[ERROR_MSG_SIZE] = "";
 	struct ibv_qp_attr attr;
 	struct ibv_qp_init_attr init_attr;
@@ -2883,9 +2932,9 @@ int rdma_cm_initialize_ud_connection_parameters(struct pingpong_context *ctx,
 	}
 
 	connection_index = ctx->cma_master.connection_index;
-	do {
-		cqes = ibv_poll_cq(ctx->recv_cq, 1, &wc);
-	} while (cqes == 0);
+	if (comm_poll_cq(ctx->recv_cq, &wc,
+			 &ctx->cma_master.connect_deadline, "UD recv"))
+		return FAILURE;
 
 	rc = wc.status || !(wc.opcode & IBV_WC_RECV) || wc.wr_id != 0;
 	if (rc) {
@@ -2931,7 +2980,7 @@ error:
 int rdma_cm_send_ud_connection_parameters(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param, int connection_index)
 {
-	int rc, cqes;
+	int rc;
 	char error_message[ERROR_MSG_SIZE] = "";
 	struct ibv_send_wr send_wr, *bad_send_wr;
 	struct ibv_sge sge;
@@ -2964,9 +3013,9 @@ int rdma_cm_send_ud_connection_parameters(struct pingpong_context *ctx,
 		goto error;
 	}
 
-	do {
-		cqes = ibv_poll_cq(ctx->send_cq, 1, &wc);
-	} while (cqes == 0);
+	if (comm_poll_cq(ctx->send_cq, &wc,
+			 &ctx->cma_master.connect_deadline, "UD send"))
+		return FAILURE;
 
 	//coverity[uninit_use]
 	rc = wc.status || wc.opcode != IBV_WC_SEND || wc.wr_id != 0;
@@ -3384,7 +3433,8 @@ int rdma_cm_connect_events(struct pingpong_context *ctx,
 	struct rdma_cm_event *event;
 
 	while (ctx->cma_master.connects_left) {
-		rc = rdma_get_cm_event(ctx->cma_master.channel, &event);
+		rc = rdma_cm_get_event_timeout(ctx->cma_master.channel, &event,
+			&ctx->cma_master.connect_deadline, "connect");
 		if (rc) {
 			error_message = "Failed to get RDMA CM event.";
 			goto error;
@@ -3420,10 +3470,14 @@ int rdma_cm_disconnect_nodes(struct pingpong_context *ctx,
 	int rc = SUCCESS, i;
 	char *error_message;
 	struct rdma_cm_event *event;
+	struct comm_deadline deadline;
 
 	if (!ctx->cma_master.disconnects_left
 		|| user_param->connection_type == UD)
 		return rc;
+
+	if (comm_deadline_init(&deadline, COMM_EXCHANGE_TIMEOUT_SEC))
+		return FAILURE;
 
 	for (i = 0; i < user_param->num_of_qps; i++) {
 		if (!ctx->cma_master.nodes[i].connected) {
@@ -3440,7 +3494,8 @@ int rdma_cm_disconnect_nodes(struct pingpong_context *ctx,
 		}
 	}
 	while (ctx->cma_master.disconnects_left) {
-		rc = rdma_get_cm_event(ctx->cma_master.channel, &event);
+		rc = rdma_cm_get_event_timeout(ctx->cma_master.channel, &event,
+			&deadline, "disconnect");
 		if (rc) {
 			error_message = "Failed to get RDMA CM event.";
 			goto error;
@@ -3577,8 +3632,11 @@ int rdma_cm_client_connection(struct pingpong_context *ctx,
 {
 	int i, rc, max_retries = 10, delay = 100000;
 	char error_message[ERROR_MSG_SIZE] = "";
+	struct comm_deadline *deadline = &ctx->cma_master.connect_deadline;
 
 	for (i = 0; i < max_retries; i++) {
+		if (comm_deadline_remaining_ms(deadline) <= 0)
+			break;
 		if (i > 0) {
 			rc = rdma_cm_allocate_nodes(ctx, user_param, hints, true);
 			if (rc) {
@@ -3597,11 +3655,13 @@ int rdma_cm_client_connection(struct pingpong_context *ctx,
 			sprintf(error_message, "Failed to destroy RDMA CM contexts.");
 			goto error;
 		}
-		usleep(delay);
+		if (i + 1 < max_retries &&
+		    comm_deadline_remaining_ms(deadline) > delay / 1000)
+			usleep(delay);
 	}
 
 	sprintf(error_message,
-		"Failed to connect RDMA CM client, tried %d times.", max_retries);
+		"Failed to connect RDMA CM client after %d attempts.", i);
 
 error:
 	return error_handler(error_message);
@@ -3734,6 +3794,11 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 		goto destroy_rdma_id;
 	}
 
+	if (comm_deadline_init(&ctx->cma_master.connect_deadline,
+			       COMM_EXCHANGE_TIMEOUT_SEC)) {
+		error_message = "Failed to start CM connection timer.";
+		goto destroy_rdma_id;
+	}
 	if (user_param->machine == CLIENT) {
 		rc = rdma_cm_client_connection(ctx, user_param, &hints);
 	} else {

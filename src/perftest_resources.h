@@ -68,6 +68,7 @@
 #include <math.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -229,8 +230,17 @@ struct cma_node {
 	int connected;
 };
 
+struct comm_deadline {
+	struct timespec warning;
+	struct timespec expires;
+	unsigned int timeout_seconds;
+	int warning_enabled;
+	int enabled;
+};
+
 /* Represents RDMA CM management needed information */
 struct cma {
+	struct comm_deadline connect_deadline;
 	struct rdma_event_channel* channel;
 	struct rdma_addrinfo* rai;
 	struct cma_node* nodes;
