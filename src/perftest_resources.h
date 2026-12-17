@@ -239,6 +239,8 @@ struct cma {
 	int disconnects_left;
 };
 
+struct qp_hist_runtime;
+
 /* Dynamic CQE polling configuration */
 struct dyn_cqe_poll_config {
 	uint16_t min;
@@ -315,6 +317,7 @@ struct pingpong_context {
 	int					tx_depth;
 	uint64_t				*scnt;
 	uint64_t				*ccnt;
+	struct qp_hist_runtime			*qp_hist;
 	uint32_t				*r_dctn;
 	uint32_t				*dci_stream_id;
 	int 					dek_number;
