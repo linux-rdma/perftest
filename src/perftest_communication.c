@@ -23,6 +23,10 @@
 #include <ctype.h>
 #endif
 
+#define PERFTEST_RDMA_CM_TOKEN_MAGIC		0x706674636d746b6eULL
+#define PERFTEST_RDMA_CM_PRIVATE_DATA_TCP_MAX	(56)
+#define PERFTEST_RDMA_CM_TOKEN_SIZE		(2 * sizeof(uint64_t))
+
 #if defined(__FreeBSD__)
 #define s6_addr32 __u6_addr.__u6_addr32
 /* states: S_N: normal, S_I: comparing integral part, S_F: comparing
@@ -2506,6 +2510,95 @@ void rdma_cm_connect_error(struct pingpong_context *ctx)
 	ctx->cma_master.connects_left--;
 }
 
+static size_t rdma_cm_private_data_size(struct perftest_parameters *user_param)
+{
+	if (user_param->connection_type == UD ||
+	    user_param->connection_type == RawEth)
+		return PERFTEST_RDMA_CM_PRIVATE_DATA_MAX;
+
+	return PERFTEST_RDMA_CM_PRIVATE_DATA_TCP_MAX;
+}
+
+static int rdma_cm_set_private_data(struct pingpong_context *ctx,
+		struct perftest_parameters *user_param,
+		struct rdma_conn_param *conn_param)
+{
+	uint64_t token_data[2];
+	size_t ai_connect_len = ctx->cma_master.rai->ai_connect_len;
+	size_t max_len;
+	size_t token_offset;
+	size_t private_data_len;
+
+	if (!ctx->cma_master.setup_token_valid) {
+		conn_param->private_data = ctx->cma_master.rai->ai_connect;
+		conn_param->private_data_len =
+			ctx->cma_master.rai->ai_connect_len;
+		return 0;
+	}
+
+	max_len = rdma_cm_private_data_size(user_param);
+	private_data_len = ai_connect_len + PERFTEST_RDMA_CM_TOKEN_SIZE;
+	if (private_data_len > max_len) {
+		fprintf(stderr, "RDMA CM private data too large: "
+			"ai_connect %zu + token %zu > %zu\n",
+			ai_connect_len, (size_t)PERFTEST_RDMA_CM_TOKEN_SIZE,
+			max_len);
+		return 1;
+	}
+
+	if (ai_connect_len)
+		memcpy(ctx->cma_master.setup_private_data,
+			ctx->cma_master.rai->ai_connect, ai_connect_len);
+
+	token_offset = ai_connect_len;
+	token_data[0] = hton_64(PERFTEST_RDMA_CM_TOKEN_MAGIC);
+	token_data[1] = hton_64(ctx->cma_master.setup_token);
+	memcpy(&ctx->cma_master.setup_private_data[token_offset], token_data,
+		sizeof(token_data));
+
+	ctx->cma_master.setup_private_data_len = private_data_len;
+	conn_param->private_data = ctx->cma_master.setup_private_data;
+	conn_param->private_data_len = ctx->cma_master.setup_private_data_len;
+
+	return 0;
+}
+
+static int rdma_cm_validate_setup_token(struct pingpong_context *ctx,
+		struct rdma_cm_event *event)
+{
+	uint64_t token_data[2];
+	const uint8_t *private_data;
+	size_t private_data_len;
+	size_t token_offset;
+	uint64_t magic;
+	uint64_t token;
+
+	if (!ctx->cma_master.setup_token_valid)
+		return 0;
+	private_data = event->param.conn.private_data;
+	private_data_len = event->param.conn.private_data_len;
+	if (private_data_len < PERFTEST_RDMA_CM_TOKEN_SIZE || !private_data) {
+		fprintf(stderr, "Rejected RDMA CM request without "
+			"setup token\n");
+		return 1;
+	}
+
+	for (token_offset = 0;
+	     token_offset <= private_data_len - PERFTEST_RDMA_CM_TOKEN_SIZE;
+	     token_offset++) {
+		memcpy(token_data, private_data + token_offset,
+			sizeof(token_data));
+		magic = ntoh_64(token_data[0]);
+		token = ntoh_64(token_data[1]);
+		if (magic == PERFTEST_RDMA_CM_TOKEN_MAGIC &&
+		    token == ctx->cma_master.setup_token)
+			return 0;
+	}
+
+	fprintf(stderr, "Rejected RDMA CM request with stale setup token\n");
+	return 1;
+}
+
 /******************************************************************************
 *
 ******************************************************************************/
@@ -2603,8 +2696,11 @@ int rdma_cm_route_handler(struct pingpong_context *ctx,
 
 	conn_param.retry_count = user_param->retry_count;
 	conn_param.rnr_retry_count = user_param->retry_count;
-	conn_param.private_data = ctx->cma_master.rai->ai_connect;
-	conn_param.private_data_len = ctx->cma_master.rai->ai_connect_len;
+	rc = rdma_cm_set_private_data(ctx, user_param, &conn_param);
+	if (rc) {
+		error_message = "Failed to set RDMA CM private data.";
+		goto error;
+	}
 
 	rc = rdma_connect(cma_id, &conn_param);
 	if (rc) {
@@ -2731,7 +2827,7 @@ error_2:
 	rdma_cm_connect_error(ctx);
 
 error_1:
-	rdma_reject(ctx->cm_id, NULL, 0);
+	rdma_reject(cma_id, NULL, 0);
 	return error_handler(error_message);
 }
 
@@ -2856,6 +2952,23 @@ int rdma_cm_connect_events(struct pingpong_context *ctx,
 		if (rc) {
 			error_message = "Failed to get RDMA CM event.";
 			goto error;
+		}
+
+		if (event->event == RDMA_CM_EVENT_CONNECT_REQUEST &&
+		    rdma_cm_validate_setup_token(ctx, event)) {
+			struct rdma_cm_id *id = event->id;
+
+			if (rdma_reject(id, NULL, 0))
+				perror("rdma_reject");
+			if (rdma_ack_cm_event(event)) {
+				error_message = "Failed to ACK stale request.";
+				goto error;
+			}
+			if (rdma_destroy_id(id)) {
+				error_message = "Failed to destroy stale ID.";
+				goto error;
+			}
+			continue;
 		}
 
 		//coverity[uninit_use]
@@ -3228,7 +3341,27 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 		}
 	}
 
-	rc = ctx_hand_shake(comm, &my_dest[0], &rem_dest[0]);
+	if (ctx->cma_master.setup_token_valid) {
+		uint8_t local = 1, remote = 0;
+
+		/* The client knows the route's private data size only now. */
+		if (user_param->machine == CLIENT) {
+			size_t limit = rdma_cm_private_data_size(user_param);
+
+			rc = rdma_cm_get_rdma_address(user_param, &hints,
+					&ctx->cma_master.rai);
+			if (rc) {
+				error_message = "Failed to resolve CM address.";
+				goto destroy_rdma_id;
+			}
+			local = ctx->cma_master.rai->ai_connect_len <=
+				limit - PERFTEST_RDMA_CM_TOKEN_SIZE;
+		}
+		rc = ctx_xchg_data(comm, &local, &remote, sizeof(local));
+		ctx->cma_master.setup_token_valid = local && remote;
+	} else {
+		rc = ctx_hand_shake(comm, &my_dest[0], &rem_dest[0]);
+	}
 	if (rc) {
 		error_message = "Failed to sync between client and server "
 			"before creating RDMA CM connection.";
