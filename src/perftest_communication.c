@@ -2355,6 +2355,13 @@ int rdma_cm_initialize_ud_connection_parameters(struct pingpong_context *ctx,
 		cqes = ibv_poll_cq(ctx->recv_cq, 1, &wc);
 	} while (cqes == 0);
 
+	if (cqes < 0) {
+		fprintf(stderr,
+			"Receive CQ poll failed during RDMA CM UD setup: %d\n",
+			cqes);
+		return FAILURE;
+	}
+
 	rc = wc.status || !(wc.opcode & IBV_WC_RECV) || wc.wr_id != 0;
 	if (rc) {
 		sprintf(error_message,
@@ -2435,6 +2442,13 @@ int rdma_cm_send_ud_connection_parameters(struct pingpong_context *ctx,
 	do {
 		cqes = ibv_poll_cq(ctx->send_cq, 1, &wc);
 	} while (cqes == 0);
+
+	if (cqes < 0) {
+		fprintf(stderr,
+			"Send CQ poll failed during RDMA CM UD setup: %d\n",
+			cqes);
+		return FAILURE;
+	}
 
 	//coverity[uninit_use]
 	rc = wc.status || wc.opcode != IBV_WC_SEND || wc.wr_id != 0;
