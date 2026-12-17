@@ -2873,6 +2873,15 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 		}
 	} else if (attr.vendor_id == 0x1dd8) {
 		dev_fname = PENSANDO_ALL;
+	} else if (attr.vendor_id == 0x2122) {
+		switch (attr.vendor_part_id) {
+		case 0x1002:
+			dev_fname = RESNICS_C3000;
+			break;
+		default:
+			dev_fname = UNKNOWN;
+			break;
+		}
 	} else {
 
 		//coverity[uninit_use]
@@ -3196,22 +3205,18 @@ static void ctx_set_max_inline(struct ibv_context *context,struct perftest_param
 					    DEF_INLINE_SEND_RC_UC_XRC ; break;
 				default   : user_param->inline_size = 0;
 			}
-			if (current_dev == NETXTREME)
+			if (current_dev == NETXTREME || current_dev == ERDMA ||
+			    current_dev == RESNICS_C3000)
 				user_param->inline_size = 96;
-			else if (current_dev == EFA)
+			else if (current_dev == EFA || current_dev == HNS ||
+				 current_dev == YUNSILICON_ANDES)
 				user_param->inline_size = 32;
 			else if (current_dev == QLOGIC_E4)
 				user_param->inline_size = 128;
-			else if (current_dev == ERDMA)
-				user_param->inline_size = 96;
-			else if (current_dev == HNS)
-				user_param->inline_size = 32;
 			else if (current_dev == INTEL_GEN1)
 				user_param->inline_size = 48;
 			else if (current_dev == INTEL_GEN2)
 				user_param->inline_size = 101;
-			else if (current_dev == YUNSILICON_ANDES)
-				user_param->inline_size = 32;
 			else if (current_dev == YUNSILICON_DIAMOND ||
 				 current_dev == YUNSILICON_DIAMOND_NEXT)
 				user_param->inline_size = 64;
