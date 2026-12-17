@@ -5159,6 +5159,10 @@ void print_report_bw (struct perftest_parameters *user_param, struct bw_report_d
 	uint64_t num_of_calculated_iters = user_param->iters;
 
 	int free_my_bw_rep = 0;
+
+	if (!user_param->tposted || !user_param->tcompleted)
+		return;
+
 	if (user_param->test_method == RUN_INFINITELY) {
 		user_param->tcompleted[opt_posted]= get_cycles();
 		/*

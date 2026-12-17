@@ -5729,6 +5729,19 @@ void handle_sigint(int sig) {
     sigint_flag = 1;
 }
 
+/*
+ * The bandwidth printer runs until this flag is set. destroy_ctx() frees
+ * tposted and tcompleted, so the thread must be joined before that.
+ */
+static atomic_int bw_report_stop;
+
+static void stop_bw_report_thread(pthread_t thread)
+{
+	atomic_store(&bw_report_stop, 1);
+	pthread_join(thread, NULL);
+	atomic_store(&bw_report_stop, 0);
+}
+
 int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	uint64_t		totscnt = 0;
@@ -5744,6 +5757,7 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 	int			send_flows_index = 0;
 	int			address_offset = 0;
 	int			flows_burst_iter = 0;
+	int			report_thread = 0;
 
 	#ifdef HAVE_IBV_WR_API
 	if (user_param->connection_type != RawEth)
@@ -5763,12 +5777,14 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 	duration_param=user_param;
 
 	pthread_t print_thread;
+	atomic_store(&bw_report_stop, 0);
 	if (pthread_create(&print_thread, NULL, &handle_signal_print_thread,(void*)&user_param->duration) != 0){
 		printf("Fail to create thread \n");
 		free(wc);
 		free(scnt_for_qp);
 		return FAILURE;
 	}
+	report_thread = 1;
 
 	if (!user_param->duplex && !has_recv_comp(user_param->verb)) {
 		signal(SIGINT, handle_sigint);
@@ -5879,6 +5895,8 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 		}
 	}
 cleaning:
+	if (report_thread)
+		stop_bw_report_thread(print_thread);
 	free(dyn_ctx);
 	free(scnt_for_qp);
 	free(wc);
@@ -5899,6 +5917,7 @@ int run_iter_bw_infinitely_server(struct pingpong_context *ctx, struct perftest_
 	uint64_t                *unused_recv_for_qp = NULL;
 	int                     *scredit_for_qp = NULL;
 	int 			return_value = 0;
+	int			report_thread = 0;
 	int 			qp_index;
 	bool			with_imm_data = false;
 	bool			verify_imm_data = false;
@@ -5949,12 +5968,14 @@ int run_iter_bw_infinitely_server(struct pingpong_context *ctx, struct perftest_
 
 	duration_param=user_param;
 	pthread_t print_thread;
+	atomic_store(&bw_report_stop, 0);
 	if (pthread_create(&print_thread, NULL, &handle_signal_print_thread, (void *)&user_param->duration) != 0)
 	{
 		printf("Fail to create thread \n");
 		return_value = FAILURE;
 		goto cleaning;
 	}
+	report_thread = 1;
 
 	user_param->iters = 0;
 	user_param->last_iters = 0;
@@ -6084,6 +6105,8 @@ int run_iter_bw_infinitely_server(struct pingpong_context *ctx, struct perftest_
 	}
 
 cleaning:
+	if (report_thread)
+		stop_bw_report_thread(print_thread);
 	free(dyn_ctx);
 	free(wc);
 	free(swc);
@@ -7821,9 +7844,14 @@ void check_alive(int sig)
  ******************************************************************************/
 void print_bw_infinite_mode()
 {
+	if (!duration_param || !duration_param->tposted ||
+	    !duration_param->tcompleted)
+		return;
+
 	print_report_bw(duration_param,NULL);
 	duration_param->last_iters = duration_param->iters;
-	duration_param->tposted[0] = get_cycles();
+	if (duration_param->tposted)
+		duration_param->tposted[0] = get_cycles();
 }
 
 /******************************************************************************
@@ -7831,12 +7859,29 @@ void print_bw_infinite_mode()
  ******************************************************************************/
 void *handle_signal_print_thread(void* duration)
 {
-	int* duration_p = (int*) duration;
-	while(1){
-		sleep(*duration_p);
+	int interval = *(int *)duration;
+	int slept;
+
+	if (interval < 1)
+		interval = 1;
+
+	while (!atomic_load(&bw_report_stop)) {
+		for (slept = 0; slept < interval; slept++) {
+			struct timespec left = { .tv_sec = 1 };
+
+			if (atomic_load(&bw_report_stop))
+				return NULL;
+			while (nanosleep(&left, &left) && errno == EINTR) {
+				if (atomic_load(&bw_report_stop))
+					return NULL;
+			}
+		}
+		if (atomic_load(&bw_report_stop))
+			break;
 		print_bw_infinite_mode();
 	}
 
+	return NULL;
 }
 
 /******************************************************************************
