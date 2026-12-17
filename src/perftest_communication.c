@@ -1967,7 +1967,8 @@ static void comm_terminal_warn(const struct timespec *start,
 	if (now.tv_nsec < start->tv_nsec)
 		elapsed--;
 	fprintf(stderr, "Still waiting for the peer to finish "
-		"(%llu min elapsed).\n",
+		"(%llu min elapsed). To detect stalls, enable "
+		"--progress_heartbeat on both peers for the next run.\n",
 		(unsigned long long)elapsed / 60);
 	warning->expires = now;
 	warning->expires.tv_sec += COMM_EXCHANGE_WARNING_SEC;
@@ -2621,6 +2622,9 @@ void exchange_versions(struct perftest_comm *user_comm, struct perftest_paramete
  ******************************************************************************/
 void check_version_compatibility(struct perftest_parameters *user_param)
 {
+	if (user_param->dont_xchg_versions &&
+	    user_param->progress_heartbeat)
+		return;
 	if ((atof(user_param->rem_version) < 5.70))
 	{
 		fprintf(stderr, "Current implementation is not compatible with versions older than 5.70\n");

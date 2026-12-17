@@ -43,6 +43,7 @@
 #include <infiniband/verbs.h>
 #include <rdma/rdma_cma.h>
 #include "perftest_resources.h"
+#include "perftest_heartbeat.h"
 
 #if defined(HAVE_MLX5DV)
 #include <infiniband/mlx5dv.h>
@@ -113,6 +114,7 @@
 #define PERF_RAW_MGID_FMT " %s: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x\n"
 
 struct perftest_comm {
+	struct progress_heartbeat  heartbeat;
 	struct pingpong_context    *rdma_ctx;
 	struct counter_context     *counter_ctx;
 	struct perftest_parameters *rdma_params;

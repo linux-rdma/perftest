@@ -128,6 +128,11 @@ int main(int argc, char *argv[])
 	exchange_versions(&user_comm, &user_param);
 	check_version_compatibility(&user_param);
 	check_sys_data(&user_comm, &user_param);
+	if (negotiate_heartbeat(&user_comm, &user_param)) {
+		fprintf(stderr, "Failed to negotiate progress heartbeat\n");
+		dealloc_comm_struct(&user_comm, &user_param);
+		goto free_devname;
+	}
 
 	/* See if MTU is valid and supported. */
 	if (check_mtu(ctx.context,&user_param, &user_comm)) {
@@ -259,9 +264,18 @@ int main(int argc, char *argv[])
 	/* For half duplex tests, server just waits for client to exit */
 	if (user_param.machine == SERVER && !user_param.duplex) {
 
-		if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
-					    &rem_dest[0])) {
-			fprintf(stderr," Failed to exchange data between server and clients\n");
+		if (user_comm.heartbeat.enabled) {
+			if (progress_heartbeat_start(&user_comm, &ctx, 1, 0) ||
+			    progress_heartbeat_wait(&user_comm)) {
+				fprintf(stderr,
+					"Progress heartbeat wait failed\n");
+				goto destroy_context;
+			}
+		} else if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
+				&rem_dest[0])) {
+			fprintf(stderr,
+				" Failed to exchange data between server "
+				"and clients\n");
 			goto destroy_context;
 		}
 
@@ -322,6 +336,11 @@ int main(int argc, char *argv[])
 	}
 
 	if (user_param.test_method == RUN_ALL) {
+		if (!user_param.duplex && user_comm.heartbeat.enabled &&
+		    progress_heartbeat_start(&user_comm, &ctx, 1, 1)) {
+			fprintf(stderr, "Failed to start progress heartbeat\n");
+			goto destroy_context;
+		}
 
 		for (i = 1; i < 24 ; ++i) {
 
@@ -341,9 +360,21 @@ int main(int argc, char *argv[])
 					goto destroy_context;
 				}
 			}
+			if (user_param.duplex && user_comm.heartbeat.enabled &&
+			    progress_heartbeat_start(&user_comm, &ctx, i, 1)) {
+				fprintf(stderr,
+					"Failed to start progress heartbeat\n");
+				goto destroy_context;
+			}
 
 			if ((validation_is_async(user_param.data_validation) ? run_iter_bw_dv : run_iter_bw)(&ctx,&user_param)) {
 				error = 17;
+				goto destroy_context;
+			}
+			if (user_param.duplex && user_comm.heartbeat.enabled &&
+			    progress_heartbeat_finish(&user_comm)) {
+				fprintf(stderr, "Failed to finish progress "
+					"heartbeat\n");
 				goto destroy_context;
 			}
 
@@ -385,9 +416,21 @@ int main(int argc, char *argv[])
 				goto destroy_context;
 			}
 		}
+		if (user_comm.heartbeat.enabled &&
+		    progress_heartbeat_start(&user_comm, &ctx, 1, 1)) {
+			fprintf(stderr, "Failed to start progress heartbeat\n");
+			goto destroy_context;
+		}
 
 		if ((validation_is_async(user_param.data_validation) ? run_iter_bw_dv : run_iter_bw)(&ctx,&user_param)) {
 			fprintf(stderr," Failed to complete run_iter_bw function successfully\n");
+			goto destroy_context;
+		}
+
+		if (user_param.duplex && user_comm.heartbeat.enabled &&
+		    progress_heartbeat_finish(&user_comm)) {
+			fprintf(stderr,
+				"Failed to finish progress heartbeat\n");
 			goto destroy_context;
 		}
 
@@ -402,7 +445,6 @@ int main(int argc, char *argv[])
 				usleep(100000);  /* 100ms delay for validator to drain */
 			}
 		}
-
 		print_report_bw(&user_param,&my_bw_rep);
 
 		if (user_param.duplex) {
@@ -428,9 +470,20 @@ int main(int argc, char *argv[])
 	} else if (user_param.test_method == RUN_INFINITELY) {
 
 		ctx_set_send_wqes(&ctx,&user_param,rem_dest);
+		if (user_comm.heartbeat.enabled &&
+		    progress_heartbeat_start(&user_comm, &ctx, 1, 1)) {
+			fprintf(stderr, "Failed to start progress heartbeat\n");
+			goto destroy_context;
+		}
 
 		if(run_iter_bw_infinitely(&ctx,&user_param)) {
 			fprintf(stderr," Error occurred while running! aborting ...\n");
+			goto destroy_context;
+		}
+		if (user_param.duplex && user_comm.heartbeat.enabled &&
+		    progress_heartbeat_finish(&user_comm)) {
+			fprintf(stderr,
+				"Failed to finish progress heartbeat\n");
 			goto destroy_context;
 		}
 	}
@@ -452,9 +505,17 @@ int main(int argc, char *argv[])
 	/* For half duplex tests, server just waits for client to exit */
 	if (user_param.machine == CLIENT && !user_param.duplex) {
 
-		if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
-					    &rem_dest[0])) {
-			fprintf(stderr," Failed to exchange data between server and clients\n");
+		if (user_comm.heartbeat.enabled) {
+			if (progress_heartbeat_finish(&user_comm)) {
+				fprintf(stderr, "Failed to finish progress "
+					"heartbeat\n");
+				goto destroy_context;
+			}
+		} else if (ctx_hand_shake_terminal(&user_comm, &my_dest[0],
+				&rem_dest[0])) {
+			fprintf(stderr,
+				" Failed to exchange data between server "
+				"and clients\n");
 			goto destroy_context;
 		}
 

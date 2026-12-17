@@ -271,6 +271,8 @@ struct dyn_poll_ctx {
 	int stabilization_iters;
 };
 
+struct progress_heartbeat;
+
 struct pingpong_context {
 	struct cma cma_master;
 	struct rdma_event_channel		*cm_channel;
@@ -353,6 +355,7 @@ struct pingpong_context {
 	uint64_t				tail_markers_offset;    /* Offset to tail markers (64-byte aligned) */
 	uint64_t				recv_slots_offset;      /* Offset to recv slots (64-byte aligned) */
 	uint64_t				atomic_returns_offset;  /* Offset to atomic return values area (64-byte aligned) */
+	struct progress_heartbeat		*heartbeat;
 	#ifdef HAVE_CC_UNPROTECTED_ALLOC
 	struct ibv_buf				**ibv_buf;
 	#endif
