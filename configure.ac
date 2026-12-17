@@ -802,12 +802,16 @@ int main() {
 CFLAGS="$save_CFLAGS"
 AC_MSG_RESULT([$HAVE_AVX2_COMPILER])
 if test "$HAVE_AVX2_COMPILER" = "yes"; then
+	save_CPPFLAGS="$CPPFLAGS"
+	CPPFLAGS="$CPPFLAGS -I$srcdir/src"
 	AC_MSG_CHECKING([for AVX2 runtime CPU support])
 	AC_RUN_IFELSE([AC_LANG_SOURCE([[
-int main() {
+#include "x86_simd.h"
+int main(void)
+{
 #if defined(__x86_64__) || defined(__i386__)
 #if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2") ? 0 : 1;
+    return supports_avx2() ? 0 : 1;
 #else
     return 1;
 #endif
@@ -819,6 +823,7 @@ int main() {
 	[HAVE_AVX2=no],
 	[HAVE_AVX2=no])
 	AC_MSG_RESULT([$HAVE_AVX2])
+	CPPFLAGS="$save_CPPFLAGS"
 else
 	HAVE_AVX2=no
 fi
@@ -844,12 +849,16 @@ int main() {
     CFLAGS="$save_CFLAGS"
     AC_MSG_RESULT([$HAVE_SSE42_COMPILER])
     if test "$HAVE_SSE42_COMPILER" = "yes"; then
-        AC_MSG_CHECKING([for SSE4.2 runtime CPU support])
+	save_CPPFLAGS="$CPPFLAGS"
+	CPPFLAGS="$CPPFLAGS -I$srcdir/src"
+	AC_MSG_CHECKING([for SSE4.2 runtime CPU support])
         AC_RUN_IFELSE([AC_LANG_SOURCE([[
-int main() {
+#include "x86_simd.h"
+int main(void)
+{
 #if defined(__x86_64__) || defined(__i386__)
 #if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("sse4.2") ? 0 : 1;
+    return supports_sse42() ? 0 : 1;
 #else
     return 1;
 #endif
@@ -861,6 +870,7 @@ int main() {
         [HAVE_SSE42=no],
         [HAVE_SSE42=no])
         AC_MSG_RESULT([$HAVE_SSE42])
+	CPPFLAGS="$save_CPPFLAGS"
     else
         HAVE_SSE42=no
     fi
