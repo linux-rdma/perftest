@@ -1,5 +1,4 @@
 #include <stdbool.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +25,7 @@
 #ifdef HAVE_CONFIG_H
 #include <config.h>
 #endif
+#include "perftest_atomic.h"
 #ifdef HAVE_SRD
 #include <infiniband/efadv.h>
 #endif

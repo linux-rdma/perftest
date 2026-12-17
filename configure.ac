@@ -75,12 +75,14 @@ AC_ARG_ENABLE([num_sge_zero],
 AC_PREFIX_DEFAULT("/usr")
 
 AC_PROG_CC
+m4_version_prereq([2.70], [], [AC_PROG_CC_C99])
 AC_PROG_CXX
 AM_PROG_AS
 AC_PROG_INSTALL
 AC_PROG_LIBTOOL
 AC_PROG_RANLIB
 AC_HEADER_STDC
+AC_CHECK_HEADERS([stdatomic.h])
 AC_CHECK_HEADERS([infiniband/verbs.h],,[AC_MSG_ERROR([ibverbs header files not found])])
 AC_CHECK_LIB([ibverbs], [ibv_get_device_list], [], [AC_MSG_ERROR([libibverbs not found])])
 AC_CHECK_LIB([rdmacm], [rdma_create_event_channel], [], AC_MSG_ERROR([librdmacm-devel not found]))

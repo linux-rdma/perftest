@@ -13,7 +13,7 @@
 #define HOST_VALIDATION_H
 
 #include <stdint.h>
-#include <stdatomic.h>
+#include "perftest_atomic.h"
 #include <pthread.h>
 #include "memory.h"
 #include "perftest_parameters.h"
