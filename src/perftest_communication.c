@@ -2933,18 +2933,17 @@ error:
 	return error_handler(error_message);
 }
 
-/******************************************************************************
-*
-******************************************************************************/
-int rdma_cm_server_connection(struct pingpong_context *ctx,
-		struct perftest_parameters *user_param, struct rdma_addrinfo *hints)
+static int rdma_cm_server_listen(struct pingpong_context *ctx,
+		struct perftest_parameters *user_param,
+		struct rdma_addrinfo *hints,
+		struct rdma_cm_id **listen_id)
 {
 	int rc;
 	char error_message[ERROR_MSG_SIZE] = "";
-	struct rdma_cm_id *listen_id;
 
-	rc = rdma_create_id(ctx->cma_master.channel, &listen_id, &ctx->cma_master,
-		hints->ai_port_space);
+	*listen_id = NULL;
+	rc = rdma_create_id(ctx->cma_master.channel, listen_id,
+		&ctx->cma_master, hints->ai_port_space);
 	if (rc) {
 		sprintf(error_message, "Failed to create RDMA CM server control ID.");
 		goto error;
@@ -2954,40 +2953,62 @@ int rdma_cm_server_connection(struct pingpong_context *ctx,
 	rc = rdma_cm_get_rdma_address(user_param, hints, &ctx->cma_master.rai);
 	if (rc) {
 		sprintf(error_message,
-			"Failed to get RDMA CM address - Error: %s.", gai_strerror(rc));
+			"Failed to get RDMA CM address - Error: %s.",
+			gai_strerror(rc));
 		goto destroy_id;
 	}
 
-	rc = rdma_bind_addr(listen_id, ctx->cma_master.rai->ai_src_addr);
+	rc = rdma_bind_addr(*listen_id, ctx->cma_master.rai->ai_src_addr);
 	if (rc) {
 		sprintf(error_message,
 			"Failed to bind RDMA CM address on the server.");
 		goto destroy_id;
 	}
 
-	rc = rdma_listen(listen_id, user_param->num_of_qps);
+	rc = rdma_listen(*listen_id, user_param->num_of_qps);
 	if (rc) {
 		sprintf(error_message,
 			"Failed to listen on RDMA CM server listen ID.");
 		goto destroy_id;
 	}
 
+	return rc;
+
+destroy_id:
+	rdma_destroy_id(*listen_id);
+	*listen_id = NULL;
+
+error:
+	return error_handler(error_message);
+}
+
+static int rdma_cm_server_accept(struct pingpong_context *ctx,
+		struct perftest_parameters *user_param,
+		struct rdma_cm_id **listen_id)
+{
+	int rc;
+	char error_message[ERROR_MSG_SIZE] = "";
+
 	rc = rdma_cm_connect_events(ctx, user_param);
 	if (rc) {
+		sprintf(error_message,
+			"Failed to connect RDMA CM server events.");
 		goto destroy_id;
 	}
 
-	rc = rdma_destroy_id(listen_id);
+	rc = rdma_destroy_id(*listen_id);
+	*listen_id = NULL;
 	if (rc) {
-		sprintf(error_message, "Failed to destroy RDMA CM server listen ID.");
+		sprintf(error_message,
+			"Failed to destroy RDMA CM server listen ID.");
 		goto error;
 	}
 
 	return rc;
 
 destroy_id:
-	//coverity[uninit_use_in_call]
-	rdma_destroy_id(listen_id);
+	rdma_destroy_id(*listen_id);
+	*listen_id = NULL;
 
 error:
 	return error_handler(error_message);
@@ -3180,6 +3201,8 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 	int rc;
 	char *error_message;
 	struct rdma_addrinfo hints;
+	struct rdma_cm_id *listen_id = NULL;
+
 	memset(&hints, 0, sizeof(hints));
 	ctx->cma_master.connects_left = user_param->num_of_qps;
 
@@ -3195,6 +3218,16 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 		goto destroy_rdma_id;
 	}
 
+	if (user_param->machine == SERVER) {
+		rc = rdma_cm_server_listen(ctx, user_param, &hints,
+			&listen_id);
+		if (rc) {
+			error_message = "Failed to listen for RDMA CM "
+				"connection.";
+			goto destroy_rdma_id;
+		}
+	}
+
 	rc = ctx_hand_shake(comm, &my_dest[0], &rem_dest[0]);
 	if (rc) {
 		error_message = "Failed to sync between client and server "
@@ -3205,7 +3238,7 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 	if (user_param->machine == CLIENT) {
 		rc = rdma_cm_client_connection(ctx, user_param, &hints);
 	} else {
-		rc = rdma_cm_server_connection(ctx, user_param, &hints);
+		rc = rdma_cm_server_accept(ctx, user_param, &listen_id);
 	}
 
 	if (rc) {
@@ -3228,11 +3261,16 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 
 
 destroy_rdma_id:
-	if (user_param->machine == CLIENT) {
+	if (listen_id) {
+		rdma_destroy_id(listen_id);
+		listen_id = NULL;
+	}
+	if (user_param->machine == CLIENT &&
+	    ctx->cma_master.nodes) {
 		for (i = 0; i < user_param->num_of_qps; i++) {
-			struct cma_node * cm_node = &ctx->cma_master.nodes[i];
-			if(cm_node && cm_node->cma_id)
-			{
+			struct cma_node *cm_node = &ctx->cma_master.nodes[i];
+
+			if (cm_node->cma_id) {
 				rc = rdma_destroy_id(cm_node->cma_id);
 				if (rc) {
 					sprintf(error_message,
