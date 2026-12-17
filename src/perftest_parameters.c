@@ -3633,10 +3633,11 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				return FAILURE;
 			}
 			duplicates_checker[long_option_index]++;
-		} else if(c > 0) {
+		} else if ((c >= 'A' && c <= 'Z') ||
+			   (c >= 'a' && c <= 'z')) {
 			/* first 52 elements of 'duplicates_checker' are saved for short options (A-Z, a-z) */
 			int char_index = (c >= 'A' && c <= 'Z') ? c - 'A' : c - ('A' + 6);
-			if (duplicates_checker[char_index] && c != '?') {
+			if (duplicates_checker[char_index]) {
 				fprintf(stderr," Duplicated argument: -%c \n", c);
 				free(duplicates_checker);
 				return FAILURE;
