@@ -6240,7 +6240,7 @@ int run_iter_bi(struct pingpong_context *ctx,
 		}
 		/* Make sure all completions from previous event were polled before waiting for another */
 		if (user_param->use_event && recv_ne == 0 && send_ne == 0) {
-			if (ctx_notify_send_recv_events(ctx)) {
+			if (ctx_notify_send_recv_events(ctx, user_param)) {
 				return_value = FAILURE;
 				goto cleaning;
 			}
