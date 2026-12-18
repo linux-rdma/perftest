@@ -724,6 +724,11 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	printf("      --use_old_post_send");
 	printf(" Use old post send flow (ibv_post_send).\n");
 
+	#ifdef HAVE_CQ_EX
+	printf("      --disable_cq_ex");
+	printf(" Disable extended CQ creation and polling for this run.\n");
+	#endif
+
 	if (tst != FS_RATE) {
 		printf("      --perform_warm_up");
 		printf(" Perform some iterations before start measuring in order to warming-up memory cache, valid in Atomic, Read and Write BW tests\n");
@@ -1190,6 +1195,7 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->use_odp			= 0;
 	user_param->use_hugepages		= 0;
 	user_param->use_old_post_send		= 0;
+	user_param->disable_cq_ex		= 0;
 	user_param->use_promiscuous		= 0;
 	user_param->use_sniffer			= 0;
 	user_param->check_alive_exited		= 0;
@@ -3332,6 +3338,9 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int odp_flag = 0;
 	static int hugepages_flag = 0;
 	static int old_post_send_flag = 0;
+	#ifdef HAVE_CQ_EX
+	static int disable_cq_ex_flag = 0;
+	#endif
 	static int use_promiscuous_flag = 0;
 	static int use_sniffer_flag = 0;
 	static int raw_mcast_flag = 0;
@@ -3547,6 +3556,10 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{.name = "odp", .has_arg = 0, .flag = &odp_flag, .val = 1},
 			{.name = "use_hugepages", .has_arg = 0, .flag = &hugepages_flag, .val = 1},
 			{.name = "use_old_post_send", .has_arg = 0, .flag = &old_post_send_flag, .val = 1},
+			#ifdef HAVE_CQ_EX
+			{.name = "disable_cq_ex", .has_arg = 0,
+			 .flag = &disable_cq_ex_flag, .val = 1},
+			#endif
 			{.name = "promiscuous", .has_arg = 0, .flag = &use_promiscuous_flag, .val = 1},
 			#if defined HAVE_SNIFFER
 			{.name = "sniffer", .has_arg = 0, .flag = &use_sniffer_flag, .val = 1},
@@ -4717,6 +4730,12 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	if(old_post_send_flag) {
 		user_param->use_old_post_send = 1;
 	}
+
+	#ifdef HAVE_CQ_EX
+	if (disable_cq_ex_flag) {
+		user_param->disable_cq_ex = 1;
+	}
+	#endif
 
 	if (use_promiscuous_flag) {
 		user_param->use_promiscuous = 1;

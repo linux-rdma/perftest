@@ -757,10 +757,24 @@ if [test $HAVE_HNSDV = yes]; then
 fi
 
 AC_TRY_LINK([#include <infiniband/verbs.h>],
-	[ibv_cq_ex_to_cq], [HAVE_CQ_EX=yes], [HAVE_CQ_EX=no])
+	[struct ibv_cq_init_attr_ex init = { .wc_flags = IBV_WC_STANDARD_FLAGS };
+	struct ibv_poll_cq_attr attr = { 0 };
+	struct ibv_cq_ex *cq = ibv_create_cq_ex(NULL, &init);
+	(void)ibv_cq_ex_to_cq(cq);
+	(void)ibv_start_poll(cq, &attr);
+	(void)ibv_next_poll(cq);
+	ibv_end_poll(cq);], [HAVE_CQ_EX=yes], [HAVE_CQ_EX=no])
 AM_CONDITIONAL([HAVE_CQ_EX], [test "x$HAVE_CQ_EX" = "xyes"])
 if [test $HAVE_CQ_EX = yes] && [test $USE_CQ_EX = yes]; then
 	AC_DEFINE([HAVE_CQ_EX], [1], [Have CQ EX API support])
+	AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <infiniband/verbs.h>]], [[
+		struct ibv_cq_init_attr_ex attr = {
+			.comp_mask = IBV_CQ_INIT_ATTR_MASK_FLAGS,
+			.flags = IBV_CREATE_CQ_ATTR_SINGLE_THREADED,
+		};
+		(void)attr;
+	]])], [AC_DEFINE([HAVE_CQ_EX_SINGLE_THREADED], [1],
+		[Have single-threaded extended CQ support])])
 else
 	HAVE_CQ_EX=no
 fi
