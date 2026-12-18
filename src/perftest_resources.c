@@ -1476,24 +1476,56 @@ int alloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_para
 
 	return SUCCESS;
 }
+
+/*
+ * Drop a pending duration or check-alive SIGALRM before freeing the
+ * timestamp buffers. alarm(0) only cancels the timer; a signal that is
+ * already pending is discarded by switching the handler to SIG_IGN.
+ * catch_alarm() writes tposted[0] / tcompleted[0], so leaving it armed
+ * across free() corrupts the heap chunk those 8-byte buffers came from.
+ */
+static void disarm_sigalrm(void)
+{
+	struct sigaction action;
+	sigset_t blocked, oldset;
+
+	if (sigaction(SIGALRM, NULL, &action))
+		return;
+	if (action.sa_handler != catch_alarm &&
+	    action.sa_handler != check_alive)
+		return;
+
+	sigemptyset(&blocked);
+	sigaddset(&blocked, SIGALRM);
+	pthread_sigmask(SIG_BLOCK, &blocked, &oldset);
+	alarm(0);
+	signal(SIGALRM, SIG_IGN);
+	signal(SIGALRM, SIG_DFL);
+	pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+}
+
 /******************************************************************************
  *
  ******************************************************************************/
 void dealloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 
+	disarm_sigalrm();
+
 	if (user_param->port_by_qp != NULL)
 		free(user_param->port_by_qp);
 
-	if (user_param->tposted != NULL)
-		free(user_param->tposted);
+	free(user_param->tposted);
+	user_param->tposted = NULL;
 
 	if (((user_param->tst == LAT || user_param->tst == FS_RATE) && user_param->test_type == DURATION) ||
 		((user_param->tst == BW || user_param->tst == LAT_BY_BW) && (user_param->machine == CLIENT || user_param->duplex)) ||
 		((user_param->tst == BW || user_param->tst == LAT_BY_BW) && has_recv_comp(user_param->verb) && user_param->machine == SERVER) ||
 		(user_param->tst == FS_RATE && user_param->test_type == ITERATIONS))
-		if (user_param->tcompleted != NULL)
-			free(user_param->tcompleted);
+	{
+		free(user_param->tcompleted);
+		user_param->tcompleted = NULL;
+	}
 
 	if (ctx->qp != NULL)
 		free(ctx->qp);
@@ -1620,6 +1652,7 @@ int destroy_ctx(struct pingpong_context *ctx,
 	int test_result = 0;
 	int num_of_qps = user_param->num_of_qps;
 	int dct_only = (user_param->machine == SERVER && !(user_param->duplex || user_param->tst == LAT));
+	disarm_sigalrm();
 
 	if (user_param->wait_destroy) {
 		printf(" Waiting %u seconds before releasing resources...\n",
@@ -1842,6 +1875,7 @@ int destroy_ctx(struct pingpong_context *ctx,
 	user_param->tposted = NULL;
 	if ((user_param->tst == BW || user_param->tst == LAT_BY_BW ) && (user_param->machine == CLIENT || user_param->duplex)) {
 		free(user_param->tcompleted);
+		user_param->tcompleted = NULL;
 		free(ctx->my_addr);
 		free(ctx->rem_addr);
 		free(ctx->scnt);
@@ -1851,6 +1885,7 @@ int destroy_ctx(struct pingpong_context *ctx,
 		 && has_recv_comp(user_param->verb)
 		 && user_param->machine == SERVER) {
 		free(user_param->tcompleted);
+		user_param->tcompleted = NULL;
 		free(ctx->my_addr);
 	}
 	if (user_param->machine == CLIENT || user_param->tst == LAT || user_param->duplex) {
@@ -7771,16 +7806,21 @@ uint16_t ctx_get_local_lid(struct ibv_context *context,int port)
  ******************************************************************************/
 void catch_alarm(int sig)
 {
+	if (!duration_param)
+		return;
+
 	switch (duration_param->state) {
 		case START_STATE:
 			duration_param->state = SAMPLE_STATE;
 			get_cpu_stats(duration_param,1);
-			duration_param->tposted[0] = get_cycles();
+			if (duration_param->tposted)
+				duration_param->tposted[0] = get_cycles();
 			alarm(duration_param->duration - 2*(duration_param->margin));
 			break;
 		case SAMPLE_STATE:
 			duration_param->state = STOP_SAMPLE_STATE;
-			duration_param->tcompleted[0] = get_cycles();
+			if (duration_param->tcompleted)
+				duration_param->tcompleted[0] = get_cycles();
 			get_cpu_stats(duration_param,2);
 			if (duration_param->margin > 0)
 				alarm(duration_param->margin);
