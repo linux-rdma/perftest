@@ -11,95 +11,6 @@
 #endif
 
 /******************************************************************************
- * Chunked transport: send/receive an arbitrarily sized byte stream as a sequence
- * of chunks of up to KV_BUF_SIZE bytes each. The total length is swapped up front.
- ******************************************************************************/
-static int write_data_chunked(struct perftest_comm *comm, void *data, size_t size, int is_rdma)
-{
-	const char *src = data;
-	size_t sent = 0;
-
-	while (sent < size) {
-		size_t chunk = size - sent;
-		if (chunk > KV_BUF_SIZE)
-			chunk = KV_BUF_SIZE;
-
-		if (is_rdma ? rdma_write_data((void *)(src + sent), comm, chunk)
-			    : ethernet_write_data(comm, (char *)(src + sent), chunk))
-			return FAILURE;
-
-		sent += chunk;
-	}
-
-	return SUCCESS;
-}
-
-static int read_data_chunked(struct perftest_comm *comm, void *data, size_t size, int is_rdma)
-{
-	char *dst = data;
-	size_t received = 0;
-
-	while (received < size) {
-		size_t chunk = size - received;
-		if (chunk > KV_BUF_SIZE)
-			chunk = KV_BUF_SIZE;
-
-		if (is_rdma ? rdma_read_data(dst + received, comm, chunk)
-			    : ethernet_read_data(comm, dst + received, chunk))
-			return FAILURE;
-
-		received += chunk;
-	}
-
-	return SUCCESS;
-}
-
-/* Bidirectional chunked exchange */
-static int ctx_xchg_data_chunked(struct perftest_comm *comm, void *my_data, size_t my_size,
-								 void **out_rem_data, size_t *out_rem_size)
-{
-	int is_rdma = comm->rdma_params->use_rdma_cm || comm->rdma_params->work_rdma_cm;
-	uint32_t my_len = htonl((uint32_t)my_size);
-	uint32_t rem_len = 0;
-	size_t rem_size;
-	char *rem_buf;
-
-	/* Swap total lengths first so each side can size its receive buffer. */
-	if (ctx_xchg_data(comm, &my_len, &rem_len, sizeof(my_len))) {
-		fprintf(stderr, " Unable to exchange chunked payload size\n");
-		return FAILURE;
-	}
-	rem_size = ntohl(rem_len);
-
-	rem_buf = malloc(rem_size + 1);
-	if (!rem_buf) {
-		fprintf(stderr, " Failed to allocate %zu bytes for peer payload\n", rem_size + 1);
-		return FAILURE;
-	}
-
-	if (comm->rdma_params->servername) {
-		if (write_data_chunked(comm, my_data, my_size, is_rdma) ||
-		    read_data_chunked(comm, rem_buf, rem_size, is_rdma)) {
-			fprintf(stderr, " Unable to exchange chunked payload\n");
-			free(rem_buf);
-			return FAILURE;
-		}
-	} else {
-		if (read_data_chunked(comm, rem_buf, rem_size, is_rdma) ||
-		    write_data_chunked(comm, my_data, my_size, is_rdma)) {
-			fprintf(stderr, " Unable to exchange chunked payload\n");
-			free(rem_buf);
-			return FAILURE;
-		}
-	}
-
-	rem_buf[rem_size] = '\0';
-	*out_rem_data = rem_buf;
-	*out_rem_size = rem_size;
-	return SUCCESS;
-}
-
-/******************************************************************************
  * Legacy path
  ******************************************************************************/
 static void mark_received(CompareFunction *cfs, int num_cfs, const char *name)
@@ -145,7 +56,8 @@ static int negotiate_params_legacy(struct perftest_comm *comm, struct perftest_p
 	local_legacy.mlx5dv_comp_mask = local_params->mlx5dv_comp_mask;
 	#endif
 
-	if (ctx_xchg_data(comm, &local_legacy, &remote_legacy, sizeof(local_legacy))) {
+	if (ctx_xchg_data(comm, &local_legacy, &remote_legacy,
+				  sizeof(local_legacy))) {
 		fprintf(stderr, " Failed to exchange negotiation parameters between server and client\n");
 		return FAILURE;
 	}
@@ -456,7 +368,8 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 	} else {
 		int remote_version;
 		int local_version = hton_int(NEGOTIATION_VERSION);
-		if (ctx_xchg_data(comm, &local_version, &remote_version, sizeof(int))) {
+		if (ctx_xchg_data(comm, &local_version, &remote_version,
+				  sizeof(int))) {
 			fprintf(stderr, " Failed to exchange negotiation version between server and clients\n");
 			return FAILURE;
 		}

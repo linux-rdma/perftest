@@ -117,6 +117,7 @@
 #define DEF_QKEY      0x11111111
 #define DEF_IMM       (42)
 #define DEF_DURATION  (5)
+#define DEF_PROGRESS_TIMEOUT (180)
 #define	DEF_MARGIN    (2)
 #define DEF_INIT_MARGIN (-1)
 #define DEF_INLINE    (-1)
@@ -178,6 +179,7 @@
 #define MIN_EQ_NUM    (0)
 #define MAX_EQ_NUM    (2048)
 #define MIN_SRQ_UD_RX_DEPTH (100)
+#define MIN_PROGRESS_TIMEOUT (3)
 
 /* Raw etherent defines */
 #define RAWETH_MIN_MSG_SIZE	(64)
@@ -714,6 +716,8 @@ struct perftest_parameters {
 	int*  				flow_label;
 	int 				retry_count;
 	int 				dont_xchg_versions;
+	int				progress_heartbeat;
+	unsigned int			progress_timeout;
 	int 				ipv6;
 	int 				raw_ipv6;
 	int 				ai_family;
