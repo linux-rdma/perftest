@@ -2905,7 +2905,8 @@ int verify_params_with_device_context(struct ibv_context *context,
 		current_dev != HNS &&
 		current_dev != YUNSILICON_ANDES &&
 		current_dev != YUNSILICON_DIAMOND&&
-		current_dev != YUNSILICON_DIAMOND_NEXT)
+		current_dev != YUNSILICON_DIAMOND_NEXT &&
+		current_dev != RESNICS_C3000)
 	{
 		if (!user_param->use_old_post_send)
 		{
