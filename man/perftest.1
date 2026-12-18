@@ -126,6 +126,30 @@ many different options and modes.
 .B -f, --margin
  measure results within margins. (default=2sec).
 .TP
+.B --qp-histogram
+ Report per-QP completion counts and bandwidth for complete sample windows.
+ Use a single message size with a polling duration bandwidth test.
+ Excludes Raw Ethernet, DC, XRC and data validation.
+ With moderated READs, the aggregate sample includes alignment and drain time.
+.TP
+.B --qp-histogram-interval-ms=<milliseconds>
+ Set the window length (default 1000, minimum 100). The window must fit
+ within the sample after both margins are removed.
+.TP
+.B --qp-histogram-core=<cpu>
+ Pin the histogram reporter to an allowed CPU.
+.TP
+.B --qp-histogram-full
+ Show all queue pairs even when there are more than 32.
+.TP
+.B --qp-histogram-file=<file>
+ Write newline-delimited JSON to a separate file. Each frame includes
+ the measurement interval and per-QP counts. A partial final window
+ is excluded. A slow reporter can combine consecutive windows. Check
+ the reported interval before comparing frames. If a completion on a
+ shared receive queue has an unknown QP number, the test stops and
+ records the reason in the file.
+.TP
 .B -F, --CPU-freq
  Do not show a warning even if cpufreq_ondemand module is loaded, and cpu-freq is not on max.
 .TP

@@ -129,6 +129,8 @@
 #define RATE_VALUES_COUNT (22)
 #define DISABLED_CQ_MOD_VALUE    (1)
 #define MSG_SIZE_CQ_MOD_LIMIT (8192)
+#define DEF_QP_HISTOGRAM_INTERVAL_MS (1000)
+#define MIN_QP_HISTOGRAM_INTERVAL_MS (100)
 
 /* Optimal Values for Inline */
 #define DEF_INLINE_WRITE (220)
@@ -709,6 +711,11 @@ struct perftest_parameters {
 	int 				cpu_util;
 	int 				out_json;
 	char				*out_json_file_name;
+	int				qp_histogram;
+	unsigned int			qp_histogram_interval_ms;
+	int				qp_histogram_core;
+	int				qp_histogram_full;
+	char				*qp_histogram_file;
 	struct cpu_util_data 		cpu_util_data;
 	int 				latency_gap;
 	int*  				flow_label;

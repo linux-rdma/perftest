@@ -33,6 +33,7 @@
 #include "perftest_resources.h"
 #include "raw_ethernet_resources.h"
 #include "host_validation.h"
+#include "qp_histogram.h"
 #include "mlx5_devx.h"
 
 static enum ibv_wr_opcode opcode_verbs_array[] = {IBV_WR_SEND,IBV_WR_SEND_WITH_IMM,IBV_WR_RDMA_WRITE,IBV_WR_RDMA_WRITE_WITH_IMM,IBV_WR_RDMA_READ};
@@ -114,6 +115,162 @@ static __always_inline int poll_completions(
 struct perftest_parameters* duration_param;
 struct check_alive_data check_alive_data;
 
+static __always_inline int qp_hist_enabled(const struct pingpong_context *ctx)
+{
+	return __builtin_expect(ctx->qp_hist != NULL, 0);
+}
+
+static int qp_hist_init_context(struct pingpong_context *ctx,
+				struct perftest_parameters *user_param)
+{
+	struct qp_hist_config config;
+	struct qp_hist_qp_meta *meta;
+	uint32_t directions = 0;
+	int rc;
+	int i;
+
+	if (!user_param->qp_histogram || ctx->qp_hist)
+		return SUCCESS;
+
+	if (user_param->machine == CLIENT || user_param->duplex)
+		directions |= QP_HIST_TX;
+	if (has_recv_comp(user_param->verb) &&
+	    (user_param->machine == SERVER || user_param->duplex))
+		directions |= QP_HIST_RX;
+
+	if (!directions) {
+		fprintf(stderr, "QP histogram: no local completion stream on "
+			"this endpoint\n");
+		return SUCCESS;
+	}
+	if (CPU_COUNT(&user_param->cpu_affinity) == 1 &&
+	    (user_param->qp_histogram_core < 0 ||
+	     CPU_ISSET(user_param->qp_histogram_core,
+		       &user_param->cpu_affinity)))
+		fprintf(stderr, "WARNING: QP histogram reporter shares the "
+			"only pinned data-plane CPU\n");
+
+	meta = calloc(user_param->num_of_qps, sizeof(*meta));
+	if (!meta)
+		return FAILURE;
+
+	for (i = 0; i < user_param->num_of_qps; i++) {
+		if (!ctx->qp[i]) {
+			fprintf(stderr,
+				"QP histogram: QP %d is not initialized\n", i);
+			free(meta);
+			return FAILURE;
+		}
+		meta[i].global_qp_id = i;
+		meta[i].local_qp_index = i;
+		meta[i].hardware_qpn = ctx->qp[i]->qp_num;
+		meta[i].port_id = user_param->dualport == ON &&
+			user_param->port_by_qp[i] ?
+			user_param->ib_port2 : user_param->ib_port;
+	}
+
+	memset(&config, 0, sizeof(config));
+	config.enabled = ON;
+	config.interval_ms = user_param->qp_histogram_interval_ms;
+	config.reporter_cpu = user_param->qp_histogram_core;
+	config.full_output = user_param->qp_histogram_full;
+	config.report_gbits = user_param->report_fmt == GBS;
+	config.message_size = user_param->size;
+	config.output_file = user_param->qp_histogram_file;
+
+	rc = qp_hist_create(&ctx->qp_hist, &config, meta,
+			    user_param->num_of_qps, directions,
+			    user_param->cq_mod);
+	free(meta);
+	if (rc) {
+		fprintf(stderr, "QP histogram: failed to initialize runtime\n");
+		return FAILURE;
+	}
+
+	return SUCCESS;
+}
+
+static __always_inline void qp_hist_sync_duration(
+	struct pingpong_context *ctx,
+	struct perftest_parameters *user_param)
+{
+	if (!qp_hist_enabled(ctx))
+		return;
+
+	if (user_param->state == SAMPLE_STATE) {
+		if (!qp_hist_is_started(ctx->qp_hist))
+			qp_hist_sample_start(ctx->qp_hist,
+					     qp_hist_monotonic_ns());
+		qp_hist_maybe_rotate(ctx->qp_hist);
+	} else if (qp_hist_is_started(ctx->qp_hist)) {
+		qp_hist_sample_stop(ctx->qp_hist, qp_hist_monotonic_ns());
+	}
+}
+
+static int qp_hist_wc_qp_index(struct pingpong_context *ctx,
+			       struct perftest_parameters *user_param,
+			       const struct ibv_wc *wc)
+{
+	if (!user_param->use_srq)
+		return (int)get_wr_id_qp_index(wc->wr_id);
+
+	return qp_hist_qp_index_by_qpn(ctx->qp_hist, wc->qp_num);
+}
+
+static void qp_hist_abort_unknown_srq_qpn(
+	struct pingpong_context *ctx,
+	const struct perftest_parameters *user_param,
+	const struct ibv_wc *wc)
+{
+	struct qp_hist_abort_info info = {
+		.reason = QP_HIST_ABORT_UNKNOWN_SRQ_QPN,
+		.cqe_qpn = wc->qp_num,
+		.wc_opcode = wc->opcode,
+		.wc_status = wc->status,
+		.wr_id = wc->wr_id,
+		.local_qp_count = user_param->num_of_qps,
+		.wc_status_name = ibv_wc_status_str(wc->status),
+	};
+
+	qp_hist_abort(ctx->qp_hist, &info);
+}
+
+static inline void record_tx(struct pingpong_context *ctx,
+			     struct perftest_parameters *params,
+			     int qp, int count)
+{
+	if (!qp_hist_enabled(ctx) || params->state != SAMPLE_STATE)
+		return;
+	if (!qp_hist_is_started(ctx->qp_hist))
+		qp_hist_sync_duration(ctx, params);
+	qp_hist_add(ctx->qp_hist, QP_HIST_TX, qp, count);
+}
+
+static inline int record_rx(struct pingpong_context *ctx,
+			    struct perftest_parameters *params,
+			    const struct ibv_wc *wc)
+{
+	int qp;
+
+	if (!qp_hist_enabled(ctx))
+		return SUCCESS;
+	if (!qp_hist_is_started(ctx->qp_hist))
+		qp_hist_sync_duration(ctx, params);
+	qp = qp_hist_wc_qp_index(ctx, params, wc);
+	if (qp < 0) {
+		qp_hist_abort_unknown_srq_qpn(ctx, params, wc);
+		return FAILURE;
+	}
+	qp_hist_add(ctx->qp_hist, QP_HIST_RX, qp, 1);
+	return SUCCESS;
+}
+
+static inline void record_credit(struct pingpong_context *ctx,
+				    struct perftest_parameters *params,
+				    const struct ibv_wc *wc)
+{
+	record_tx(ctx, params, get_wr_id_qp_index(wc->wr_id), params->cq_mod);
+}
 
 /******************************************************************************
  * Beginning
@@ -1300,6 +1457,7 @@ int alloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_para
 {
 	uint64_t tarr_size;
 	int num_of_qps_factor;
+	ctx->qp_hist = NULL;
 	ctx->cache_line_size = user_param->cache_line_size;
 	uint64_t sync_cycle_buffer;
 
@@ -1481,6 +1639,7 @@ int alloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_para
  ******************************************************************************/
 void dealloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
+	qp_hist_destroy(&ctx->qp_hist);
 
 	if (user_param->port_by_qp != NULL)
 		free(user_param->port_by_qp);
@@ -1620,6 +1779,8 @@ int destroy_ctx(struct pingpong_context *ctx,
 	int test_result = 0;
 	int num_of_qps = user_param->num_of_qps;
 	int dct_only = (user_param->machine == SERVER && !(user_param->duplex || user_param->tst == LAT));
+
+	qp_hist_destroy(&ctx->qp_hist);
 
 	if (user_param->wait_destroy) {
 		printf(" Waiting %u seconds before releasing resources...\n",
@@ -4801,6 +4962,7 @@ cleaning:
 int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	int 			ne,qp_index,warmindex,warmupsession;
+	int			warmup_cqe_credit;
 	int 			err = 0;
 	struct ibv_wc 		wc;
 	struct ibv_wc 		*wc_for_cleaning = NULL;
@@ -4812,6 +4974,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 		num_of_qps /= 2;
 
 	warmupsession = (user_param->post_list == 1) ? user_param->tx_depth : user_param->post_list;
+	warmup_cqe_credit = user_param->post_list == 1 ?
+			    1 : user_param->cq_mod;
 	ALLOCATE(wc_for_cleaning,struct ibv_wc,user_param->tx_depth);
 
 #ifdef HAVE_IBV_WR_API
@@ -4855,7 +5019,7 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 					goto cleaning;
 				}
 
-				warmindex -= user_param->post_list;
+				warmindex -= warmup_cqe_credit;
 
 			} else if (ne < 0) {
 				return_value = FAILURE;
@@ -4868,6 +5032,52 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 cleaning:
 	free(wc_for_cleaning);
 	return return_value;
+}
+
+enum duration_epoch_phase {
+	EPOCH_WARMUP,
+	EPOCH_WARMUP_CLOSE,
+	EPOCH_WARMUP_DRAIN,
+	EPOCH_SAMPLE,
+	EPOCH_SAMPLE_CLOSE,
+	EPOCH_SAMPLE_DRAIN,
+	EPOCH_COOLDOWN,
+	EPOCH_DONE,
+};
+
+static int set_duration_deadline(struct timespec *deadline, int seconds)
+{
+	if (clock_gettime(CLOCK_MONOTONIC, deadline))
+		return FAILURE;
+
+	deadline->tv_sec += seconds;
+	return SUCCESS;
+}
+
+static int check_deadline(const struct timespec *deadline)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return -1;
+
+	if (now.tv_sec != deadline->tv_sec)
+		return now.tv_sec > deadline->tv_sec;
+
+	return now.tv_nsec >= deadline->tv_nsec;
+}
+
+static int check_cq_mod_alignment(struct pingpong_context *ctx,
+				  int num_of_qps, int cq_mod)
+{
+	int index;
+
+	for (index = 0; index < num_of_qps; index++) {
+		if (ctx->scnt[index] % cq_mod)
+			return 0;
+	}
+
+	return 1;
 }
 
 /******************************************************************************
@@ -4898,6 +5108,16 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	int			send_flows_index = 0;
 	int			address_offset = 0;
 	int			flows_burst_iter = 0;
+	int			duration_epoch;
+	int			deadline_status;
+	int			sample_duration;
+	uint64_t		sample_start_scnt = 0;
+	uint64_t		sample_end_scnt = 0;
+	struct timespec		duration_deadline;
+	enum duration_epoch_phase duration_phase = EPOCH_DONE;
+
+	if (qp_hist_init_context(ctx, user_param))
+		return FAILURE;
 
 	struct dyn_poll_ctx *dyn_ctx = init_dyn_poll_ctx(user_param);
 	if (!dyn_ctx) {
@@ -4911,7 +5131,38 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	#endif
 
 	ALLOCATE(wc ,struct ibv_wc ,dyn_ctx->config.max);
-	if (user_param->test_type == DURATION) {
+	/*
+	 * A moderated CQE credits multiple WRs. Use drained, CQ-aligned
+	 * boundaries so one CQE cannot straddle two duration phases.
+	 */
+	duration_epoch = user_param->test_type == DURATION &&
+			 user_param->verb == READ && user_param->cq_mod > 1;
+	sample_duration = user_param->duration - 2 * user_param->margin;
+
+	if (duration_epoch) {
+		user_param->iters = 0;
+		user_param->state = START_STATE;
+		if (user_param->margin > 0) {
+			duration_phase = EPOCH_WARMUP;
+			if (set_duration_deadline(&duration_deadline,
+						  user_param->margin)) {
+				perror("clock_gettime");
+				return_value = FAILURE;
+				goto cleaning;
+			}
+		} else {
+			duration_phase = EPOCH_SAMPLE;
+			user_param->state = SAMPLE_STATE;
+			get_cpu_stats(user_param, 1);
+			user_param->tposted[0] = get_cycles();
+			if (set_duration_deadline(&duration_deadline,
+						  sample_duration)) {
+				perror("clock_gettime");
+				return_value = FAILURE;
+				goto cleaning;
+			}
+		}
+	} else if (user_param->test_type == DURATION) {
 		duration_param=user_param;
 		duration_param->state = START_STATE;
 		signal(SIGALRM, catch_alarm);
@@ -4929,7 +5180,8 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	/* Will be 0, in case of Duration (look at force_dependencies or in the exp above). */
 	tot_iters = (uint64_t)user_param->iters*num_of_qps;
 
-	if (user_param->test_type == DURATION && user_param->state != START_STATE && user_param->margin > 0) {
+	if (!duration_epoch && user_param->test_type == DURATION &&
+	    user_param->state != START_STATE && user_param->margin > 0) {
 		fprintf(stderr, "Failed: margin is not long enough (taking samples before warmup ends)\n");
 		fprintf(stderr, "Please increase margin or decrease tx_depth\n");
 		return_value = FAILURE;
@@ -4972,6 +5224,89 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	while (totscnt < tot_iters  || totccnt < tot_iters ||
 		(user_param->test_type == DURATION && user_param->state != END_STATE) ) {
 
+		qp_hist_sync_duration(ctx, user_param);
+		if (duration_epoch) {
+			if (duration_phase == EPOCH_COOLDOWN) {
+				deadline_status =
+					check_deadline(&duration_deadline);
+				if (deadline_status < 0) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				if (deadline_status) {
+					user_param->state = END_STATE;
+					break;
+				}
+			} else if (duration_phase == EPOCH_WARMUP ||
+				   duration_phase == EPOCH_SAMPLE) {
+				deadline_status =
+					check_deadline(&duration_deadline);
+				if (deadline_status < 0) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				if (deadline_status) {
+					duration_phase =
+						duration_phase ==
+						EPOCH_WARMUP ?
+						EPOCH_WARMUP_CLOSE :
+						EPOCH_SAMPLE_CLOSE;
+				}
+			}
+
+			if (duration_phase == EPOCH_WARMUP_CLOSE &&
+			    check_cq_mod_alignment(ctx, num_of_qps,
+						   user_param->cq_mod))
+				duration_phase = EPOCH_WARMUP_DRAIN;
+
+			if (duration_phase == EPOCH_SAMPLE_CLOSE &&
+			    check_cq_mod_alignment(ctx, num_of_qps,
+						   user_param->cq_mod)) {
+				sample_end_scnt = totscnt;
+				duration_phase = EPOCH_SAMPLE_DRAIN;
+			}
+
+			if (duration_phase == EPOCH_WARMUP_DRAIN &&
+			    totccnt == totscnt) {
+				sample_start_scnt = totscnt;
+				user_param->iters_per_port[0] = 0;
+				user_param->iters_per_port[1] = 0;
+				user_param->state = SAMPLE_STATE;
+				qp_hist_sync_duration(ctx, user_param);
+				get_cpu_stats(user_param, 1);
+				user_param->tposted[0] = get_cycles();
+				if (set_duration_deadline(&duration_deadline,
+							  sample_duration)) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				duration_phase = EPOCH_SAMPLE;
+			}
+
+			if (duration_phase == EPOCH_SAMPLE_DRAIN &&
+			    totccnt == sample_end_scnt) {
+				user_param->iters =
+					sample_end_scnt - sample_start_scnt;
+				user_param->tcompleted[0] = get_cycles();
+				get_cpu_stats(user_param, 2);
+				user_param->state = STOP_SAMPLE_STATE;
+				qp_hist_sync_duration(ctx, user_param);
+				if (!user_param->margin) {
+					user_param->state = END_STATE;
+					break;
+				}
+				if (set_duration_deadline(&duration_deadline,
+							  user_param->margin)) {
+					perror("clock_gettime");
+					return_value = FAILURE;
+					goto cleaning;
+				}
+				duration_phase = EPOCH_COOLDOWN;
+			}
+		}
 		/* main loop to run over all the qps and post each time n messages */
 		for (index =0 ; index < num_of_qps ; index++) {
 			if (user_param->rate_limit_type == SW_RATE_LIMIT && is_sending_burst == 0) {
@@ -4986,6 +5321,39 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 			while ((ctx->scnt[index] < user_param->iters || user_param->test_type == DURATION) &&
 					(ctx->scnt[index] + user_param->post_list) <= (user_param->tx_depth + ctx->ccnt[index]) &&
 					!((user_param->rate_limit_type == SW_RATE_LIMIT ) && is_sending_burst == 0)) {
+				if (duration_epoch &&
+				    (duration_phase == EPOCH_WARMUP ||
+				     duration_phase == EPOCH_SAMPLE)) {
+					deadline_status = check_deadline(
+						&duration_deadline);
+					if (deadline_status < 0) {
+						perror("clock_gettime");
+						return_value = FAILURE;
+						goto cleaning;
+					}
+					if (deadline_status) {
+						duration_phase =
+							duration_phase ==
+							EPOCH_WARMUP ?
+							EPOCH_WARMUP_CLOSE :
+							EPOCH_SAMPLE_CLOSE;
+					}
+				}
+
+				if (duration_epoch &&
+				    ((duration_phase ==
+				      EPOCH_WARMUP_CLOSE ||
+				      duration_phase ==
+				      EPOCH_SAMPLE_CLOSE) &&
+				     !(ctx->scnt[index] % user_param->cq_mod)))
+					break;
+
+				if (duration_epoch &&
+				    (duration_phase ==
+				     EPOCH_WARMUP_DRAIN ||
+				     duration_phase ==
+				     EPOCH_SAMPLE_DRAIN))
+					break;
 
 				if (ctx->send_rcredit) {
 					uint32_t swindow = ctx->scnt[index] + user_param->post_list - ctx->credit_buf[index];
@@ -5038,6 +5406,13 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 
 			ctx->scnt[index] += user_param->post_list;
 			totscnt += user_param->post_list;
+			if (duration_epoch && user_param->report_per_port &&
+			    (duration_phase == EPOCH_SAMPLE ||
+			     duration_phase == EPOCH_SAMPLE_CLOSE)) {
+				user_param->iters_per_port[
+					user_param->port_by_qp[index]] +=
+					user_param->post_list;
+			}
 
 				/* ask for completion on this wr */
 				if (user_param->post_list == 1 &&
@@ -5097,7 +5472,14 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 								user_param->tcompleted[totccnt-1] = get_cycles();
 						}
 
-						if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE) {
+						record_tx(ctx, user_param,
+							  qp_index, fill);
+
+						if (!duration_epoch &&
+						    user_param->test_type ==
+							DURATION &&
+						    user_param->state ==
+							SAMPLE_STATE) {
 							if (user_param->report_per_port) {
 								user_param->iters_per_port[user_param->port_by_qp[qp_index]] += user_param->cq_mod;
 							}
@@ -5118,6 +5500,7 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 
 cleaning:
 	free(dyn_ctx);
+	qp_hist_sync_duration(ctx, user_param);
 	free(wc);
 	return return_value;
 }
@@ -5467,6 +5850,9 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 	uint64_t		expected_data_addr;
 	uint64_t		actual_data_addr;
 
+	if (qp_hist_init_context(ctx, user_param))
+		return FAILURE;
+
 	struct dyn_poll_ctx *dyn_ctx = init_dyn_poll_ctx(user_param);
 	if (!dyn_ctx) {
 		fprintf(stderr, "Failed to allocate dynamic polling context\n");
@@ -5513,6 +5899,7 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 	check_alive_data.g_total_iters = tot_iters;
 
 	while (rcnt < tot_iters || (user_param->test_type == DURATION && user_param->state != END_STATE)) {
+		qp_hist_sync_duration(ctx, user_param);
 
 		if (user_param->use_event) {
 			if (ctx_notify_events(ctx->recv_channel)) {
@@ -5596,6 +5983,12 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 					check_alive_data.current_totrcnt = rcnt;
 
 					if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE) {
+						if (record_rx(ctx,
+							   user_param,
+							   &wc[i])) {
+							return_value = FAILURE;
+							goto cleaning;
+						}
 						if (user_param->report_per_port) {
 							user_param->iters_per_port[user_param->port_by_qp[qp_index]]++;
 						}
@@ -5703,6 +6096,7 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 		user_param->tcompleted[0] = get_cycles();
 
 cleaning:
+	qp_hist_sync_duration(ctx, user_param);
 	if (ctx->send_rcredit) {
 		if (clean_scq_credit(tot_scredit, ctx, user_param))
 			return_value = FAILURE;
@@ -6129,6 +6523,9 @@ int run_iter_bi(struct pingpong_context *ctx,
 	bool			unlimited_repost = user_param->test_type == DURATION ||
 						   (ctx->active_recv_qps && user_param->num_of_qps > 1);
 
+	if (qp_hist_init_context(ctx, user_param))
+		return FAILURE;
+
 	#ifdef HAVE_IBV_WR_API
 	if (user_param->connection_type != RawEth)
 		ctx_post_send_work_request_func_pointer(ctx, user_param);
@@ -6193,8 +6590,10 @@ int run_iter_bi(struct pingpong_context *ctx,
 	iters=user_param->iters;
 	check_alive_data.g_total_iters = tot_iters;
 
-	while ((user_param->test_type == DURATION && user_param->state != END_STATE) ||
-							totscnt < tot_iters || totccnt < tot_iters || totrcnt < tot_iters ) {
+	while ((user_param->test_type == DURATION &&
+		user_param->state != END_STATE) || totscnt < tot_iters ||
+	       totccnt < tot_iters || totrcnt < tot_iters) {
+		qp_hist_sync_duration(ctx, user_param);
 
 		for (index=0; index < num_of_qps; index++) {
 			while (before_first_rx == OFF && (ctx->scnt[index] < iters || user_param->test_type == DURATION) &&
@@ -6293,6 +6692,11 @@ int run_iter_bi(struct pingpong_context *ctx,
 				check_alive_data.current_totrcnt = totrcnt;
 
 				if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE) {
+					if (record_rx(ctx,
+						      user_param, &wc[i])) {
+						return_value = FAILURE;
+						goto cleaning;
+					}
 					if (user_param->report_per_port) {
 						user_param->iters_per_port[user_param->port_by_qp[qp_index]]++;
 					}
@@ -6364,6 +6768,10 @@ int run_iter_bi(struct pingpong_context *ctx,
 										else
 											user_param->tcompleted[totccnt-1] = get_cycles();
 									}
+								  record_credit(
+								    ctx,
+								    user_param,
+								    &credit_wc);
 									if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE)
 										user_param->iters += user_param->cq_mod;
 								}
@@ -6434,6 +6842,8 @@ int run_iter_bi(struct pingpong_context *ctx,
 					}
 
 					if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE) {
+						record_tx(ctx, user_param,
+							  qp_index, fill);
 						if (user_param->report_per_port) {
 							user_param->iters_per_port[user_param->port_by_qp[(int)get_wr_id_qp_index(wc[i].wr_id)]] += user_param->cq_mod;
 						}
@@ -6461,6 +6871,7 @@ int run_iter_bi(struct pingpong_context *ctx,
 	}
 
 cleaning:
+	qp_hist_sync_duration(ctx, user_param);
 	check_alive_data.last_totrcnt=0;
 	free(rcnt_for_qp);
 	free(scredit_for_qp);
