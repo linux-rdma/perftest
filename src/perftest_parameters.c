@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #endif
 #include "perftest_parameters.h"
+#include "x86_simd.h"
 #include "validation_common.h"
 #include "mlx5_devx.h"
 #include "raw_ethernet_resources.h"
@@ -1474,9 +1475,9 @@ static int host_validation_runtime_supported(void)
 	return __builtin_cpu_supports("avx512f") &&
 	       __builtin_cpu_supports("avx512bw");
 #elif defined(HAVE_AVX2)
-	return __builtin_cpu_supports("avx2");
+	return supports_avx2();
 #elif defined(HAVE_SSE42)
-	return __builtin_cpu_supports("sse4.2");
+	return supports_sse42();
 #endif
 #else
 	return 1;
