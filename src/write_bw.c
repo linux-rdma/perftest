@@ -71,7 +71,7 @@ int main(int argc, char *argv[])
 	if (ret_parser) {
 		if (ret_parser != VERSION_EXIT && ret_parser != HELP_EXIT)
 			fprintf(stderr," Parser function exited with Error\n");
-		goto return_error;
+		goto free_devname;
 	}
 
 	if((user_param.connection_type == DC || user_param.use_xrc) && user_param.duplex) {
@@ -82,12 +82,12 @@ int main(int argc, char *argv[])
 	ib_dev = ctx_find_dev(&user_param.ib_devname);
 	if (!ib_dev) {
 		fprintf(stderr," Unable to find the Infiniband/RoCE device\n");
-		goto return_error;
+		goto free_devname;
 	}
 
 	/* Set the affinity to the CPU cores or NUMA node */
 	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
-		goto return_error;
+		goto free_devname;
 	}
 
 	/* Getting the relevant context from the device */
