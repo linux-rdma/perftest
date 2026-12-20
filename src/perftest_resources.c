@@ -2468,14 +2468,6 @@ int create_single_mr(struct pingpong_context *ctx, struct perftest_parameters *u
 	} else
 	#endif
 	{
-		if (user_param->memory_type == MEMORY_MMAP) {
-			#if defined(__FreeBSD__)
-			posix_memalign(ctx->buf, user_param->cycle_buffer, ctx->buff_size);
-			#else
-			ctx->buf = memalign(user_param->cycle_buffer, ctx->buff_size);
-			#endif
-		}
-
 		if (ctx->memory->allocate_buffer(ctx->memory, user_param->cycle_buffer, ctx->buff_size,
 							&dmabuf_fd, &dmabuf_offset, &ctx->buf[qp_index],
 							&can_init_mem)) {
