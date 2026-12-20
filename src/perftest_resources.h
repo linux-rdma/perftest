@@ -1014,17 +1014,24 @@ static __inline void increase_rem_addr(struct ibv_send_wr *wr,int size,uint64_t 
  * Block until any event (send or receive) is available, and rearm the
  * appropriate completion channel.
  */
-static __inline int ctx_notify_send_recv_events(struct pingpong_context *ctx)
+static __inline int ctx_notify_send_recv_events(struct pingpong_context *ctx,
+		const struct perftest_parameters *params)
 {
 	fd_set rfds;
+	int nfds = MAX(ctx->recv_channel->fd, ctx->send_channel->fd) + 1;
+	int ret;
 
-	FD_ZERO(&rfds);
-	FD_SET(ctx->recv_channel->fd, &rfds);
-	FD_SET(ctx->send_channel->fd, &rfds);
+	do {
+		if (params->test_type == DURATION && params->state == END_STATE)
+			return SUCCESS;
 
-	if (select(MAX(ctx->recv_channel->fd,
-		       ctx->send_channel->fd) + 1,
-		   &rfds, NULL, NULL, NULL) == -1) {
+		FD_ZERO(&rfds);
+		FD_SET(ctx->recv_channel->fd, &rfds);
+		FD_SET(ctx->send_channel->fd, &rfds);
+		ret = select(nfds, &rfds, NULL, NULL, NULL);
+	} while (ret == -1 && errno == EINTR);
+
+	if (ret == -1) {
 		fprintf(stderr, "Failed to get completion events: %s\n",
 			strerror(errno));
 		return FAILURE;
