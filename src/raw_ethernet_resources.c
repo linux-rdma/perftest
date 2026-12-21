@@ -1063,7 +1063,8 @@ int run_iter_fw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 
 		if ((user_param->test_type == ITERATIONS && (totrcnt < tot_iters)) ||
 			(user_param->test_type == DURATION && user_param->state != END_STATE)) {
-				ne = ibv_poll_cq(ctx->recv_cq, CTX_POLL_BATCH, wc);
+				ne = ctx_poll_cq(ctx, ctx->recv_cq,
+					CTX_POLL_BATCH, wc);
 
 			if (ne > 0) {
 				if (user_param->machine == SERVER && firstRx && user_param->test_type == DURATION) {
@@ -1092,7 +1093,8 @@ int run_iter_fw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 			}
 		}
 		if ((totccnt < tot_iters) || (user_param->test_type == DURATION && user_param->state != END_STATE)) {
-			ne = ibv_poll_cq(ctx->send_cq, CTX_POLL_BATCH, wc_tx);
+			ne = ctx_poll_cq(ctx, ctx->send_cq, CTX_POLL_BATCH,
+				wc_tx);
 			if (ne > 0) {
 				for (i = 0; i < ne; i++) {
 					qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);

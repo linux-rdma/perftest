@@ -722,6 +722,7 @@ struct perftest_parameters {
 	int 				use_odp;
 	int				use_hugepages;
 	int				use_old_post_send;
+	int				disable_cq_ex;
 	int				use_promiscuous;
 	int				use_sniffer;
 	int				check_alive_exited;

@@ -286,6 +286,10 @@ struct pingpong_context {
 	struct ibv_mr				*null_mr;
 	struct ibv_cq				*send_cq;
 	struct ibv_cq				*recv_cq;
+	#ifdef HAVE_CQ_EX
+	int (*poll_cq)(struct ibv_cq *cq, int num_entries,
+		       struct ibv_wc *wc, uint32_t fields);
+	#endif
 	void					**buf;
 	struct ibv_ah				**ah;
 	struct ibv_qp				**qp;
@@ -960,6 +964,35 @@ int run_iter_lat_burst_server(struct pingpong_context *ctx, struct perftest_para
  * Return Value : The Lid itself. (No error values).
  */
 uint16_t ctx_get_local_lid(struct ibv_context *context, int ib_port);
+
+enum poll_wc_fields {
+	POLL_WC_OPCODE = 1 << 0,
+	POLL_WC_FLAGS = 1 << 1,
+	POLL_WC_IMM_DATA = 1 << 2,
+	POLL_WC_QP_NUM = 1 << 3,
+	POLL_WC_SLID = 1 << 4,
+	POLL_WC_SL = 1 << 5,
+	POLL_WC_DLID_PATH_BITS = 1 << 6,
+	POLL_WC_BYTE_LEN = 1 << 7,
+};
+
+static __inline int ctx_poll_cq_fields(struct pingpong_context *ctx,
+				       struct ibv_cq *cq, int num_entries,
+				       struct ibv_wc *wc, uint32_t fields)
+{
+#ifdef HAVE_CQ_EX
+	return ctx->poll_cq(cq, num_entries, wc, fields);
+#else
+	return ibv_poll_cq(cq, num_entries, wc);
+#endif
+}
+
+static __inline int ctx_poll_cq(struct pingpong_context *ctx,
+				struct ibv_cq *cq, int num_entries,
+				struct ibv_wc *wc)
+{
+	return ctx_poll_cq_fields(ctx, cq, num_entries, wc, 0);
+}
 
 /* ctx_notify_events
  *

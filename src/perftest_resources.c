@@ -41,6 +41,73 @@ static enum ibv_wr_opcode opcode_atomic_array[] = {IBV_WR_ATOMIC_CMP_AND_SWP,IBV
 #define CPU_UTILITY "/proc/stat"
 #define DC_KEY 0xffeeddcc
 
+#ifdef HAVE_CQ_EX
+static int poll_cq_legacy(struct ibv_cq *cq, int num_entries,
+			  struct ibv_wc *wc, uint32_t fields)
+{
+	return ibv_poll_cq(cq, num_entries, wc);
+}
+
+static void read_wc_ex(struct ibv_cq_ex *cq, struct ibv_wc *wc,
+		       uint32_t fields)
+{
+	wc->wr_id = cq->wr_id;
+	wc->status = cq->status;
+	if (cq->status != IBV_WC_SUCCESS) {
+		wc->vendor_err = ibv_wc_read_vendor_err(cq);
+		wc->qp_num = ibv_wc_read_qp_num(cq);
+		wc->opcode = 0;
+		return;
+	}
+
+	if (fields & POLL_WC_OPCODE)
+		wc->opcode = ibv_wc_read_opcode(cq);
+	if (fields & POLL_WC_FLAGS)
+		wc->wc_flags = ibv_wc_read_wc_flags(cq);
+	if (fields & POLL_WC_IMM_DATA)
+		wc->imm_data = ibv_wc_read_imm_data(cq);
+	if (fields & POLL_WC_QP_NUM)
+		wc->qp_num = ibv_wc_read_qp_num(cq);
+	if (fields & POLL_WC_SLID)
+		wc->slid = ibv_wc_read_slid(cq);
+	if (fields & POLL_WC_SL)
+		wc->sl = ibv_wc_read_sl(cq);
+	if (fields & POLL_WC_DLID_PATH_BITS)
+		wc->dlid_path_bits = ibv_wc_read_dlid_path_bits(cq);
+	if (fields & POLL_WC_BYTE_LEN)
+		wc->byte_len = ibv_wc_read_byte_len(cq);
+}
+
+static int poll_cq_ex(struct ibv_cq *cq, int num_entries, struct ibv_wc *wc,
+		      uint32_t fields)
+{
+	struct ibv_cq_ex *cqx = (struct ibv_cq_ex *)cq;
+	struct ibv_poll_cq_attr attr = { 0 };
+	int ne = 0;
+	int ret;
+
+	ret = ibv_start_poll(cqx, &attr);
+	if (ret == ENOENT)
+		return 0;
+	if (ret)
+		return ret > 0 ? -ret : ret;
+
+	while (ne < num_entries) {
+		read_wc_ex(cqx, &wc[ne], fields);
+		ne++;
+		if (ne == num_entries)
+			break;
+		ret = ibv_next_poll(cqx);
+		if (ret)
+			break;
+	}
+	ibv_end_poll(cqx);
+	if (ret && ret != ENOENT)
+		return ret > 0 ? -ret : ret;
+	return ne;
+}
+#endif
+
 /* Initialize dynamic polling context */
 static struct dyn_poll_ctx *init_dyn_poll_ctx(struct perftest_parameters *user_param)
 {
@@ -65,13 +132,15 @@ static struct dyn_poll_ctx *init_dyn_poll_ctx(struct perftest_parameters *user_p
 }
 
 static __always_inline int poll_cq_adaptive(
+	struct pingpong_context *ctx,
 	struct ibv_cq *cq,
 	struct ibv_wc *wc,
 	const struct dyn_cqe_poll_config *config,
 	struct dyn_poll_state *state,
-	int *dynamic_enabled)
+	int *dynamic_enabled,
+	uint32_t fields)
 {
-	int ne = ibv_poll_cq(cq, state->curr_size, wc);
+	int ne = ctx_poll_cq_fields(ctx, cq, state->curr_size, wc, fields);
 
 	if (ne == state->curr_size && state->curr_size < config->max) {
 		state->curr_size = (uint16_t)MIN((state->curr_size + ne) / 2, config->max);
@@ -93,22 +162,27 @@ static __always_inline int poll_cq_adaptive(
 	return ne;
 }
 static __always_inline int poll_completions(
+	struct pingpong_context *ctx,
 	struct ibv_cq *cq,
 	struct ibv_wc *wc,
 	struct dyn_poll_ctx *dyn_ctx,
 	uint64_t curr_count,
-	int *dynamic_enabled)
+	int *dynamic_enabled,
+	uint32_t fields)
 {
 	if (*dynamic_enabled && curr_count < dyn_ctx->stabilization_iters) {
 		return poll_cq_adaptive(
+			ctx,
 			cq,
 			wc,
 			&dyn_ctx->config,
 			&dyn_ctx->state,
-			dynamic_enabled
+			dynamic_enabled,
+			fields
 		);
 	}
-	return ibv_poll_cq(cq, dyn_ctx->state.curr_size, wc);
+	return ctx_poll_cq_fields(ctx, cq, dyn_ctx->state.curr_size,
+				  wc, fields);
 }
 
 struct perftest_parameters* duration_param;
@@ -2039,6 +2113,30 @@ static int is_sig_offload_supported(struct ibv_context *ibv_ctx)
  *
  ******************************************************************************/
 
+#ifdef HAVE_CQ_EX
+static struct ibv_cq *create_cq_ex(struct ibv_context *context,
+				   struct ibv_cq_init_attr_ex *attr)
+{
+	struct ibv_cq_ex *cq;
+
+#ifdef HAVE_CQ_EX_SINGLE_THREADED
+	attr->comp_mask |= IBV_CQ_INIT_ATTR_MASK_FLAGS;
+	attr->flags = IBV_CREATE_CQ_ATTR_SINGLE_THREADED;
+#endif
+	cq = ibv_create_cq_ex(context, attr);
+#ifdef HAVE_CQ_EX_SINGLE_THREADED
+	if (!cq && errno == EOPNOTSUPP &&
+	    (attr->flags & IBV_CREATE_CQ_ATTR_SINGLE_THREADED)) {
+		attr->flags &= ~IBV_CREATE_CQ_ATTR_SINGLE_THREADED;
+		if (!attr->flags)
+			attr->comp_mask &= ~IBV_CQ_INIT_ATTR_MASK_FLAGS;
+		cq = ibv_create_cq_ex(context, attr);
+	}
+#endif
+	return cq ? ibv_cq_ex_to_cq(cq) : NULL;
+}
+#endif
+
 int create_reg_cqs(struct pingpong_context *ctx,
 		   struct perftest_parameters *user_param,
 		   int tx_buffer_depth, int need_recv_cq)
@@ -2053,19 +2151,32 @@ int create_reg_cqs(struct pingpong_context *ctx,
 		.cq_context = NULL,
 		.channel = ctx->send_channel,
 		.comp_vector = user_param->eq_num,
+		.wc_flags = IBV_WC_STANDARD_FLAGS,
 	};
 
-	if (ctx->pad != ctx->pd) {
-		send_cq_attr.parent_domain = ctx->pad;
-		send_cq_attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
+	int cq_uses_pad = ctx->pad != ctx->pd;
+
+	ctx->poll_cq = poll_cq_legacy;
+	if (user_param->disable_cq_ex) {
+		if (cq_uses_pad) {
+			fprintf(stderr,
+				"Cannot disable CQ ex with a parent domain\n");
+			return FAILURE;
+		}
+		goto cq_ex_not_supported;
 	}
-	ctx->send_cq = ibv_cq_ex_to_cq(ibv_create_cq_ex(ctx->context, &send_cq_attr));
+	if (cq_uses_pad) {
+		send_cq_attr.parent_domain = ctx->pad;
+		send_cq_attr.comp_mask |= IBV_CQ_INIT_ATTR_MASK_PD;
+	}
+	ctx->send_cq = create_cq_ex(ctx->context, &send_cq_attr);
 	if (!ctx->send_cq) {
-		if (ctx->pad == ctx->pd && errno == EOPNOTSUPP)
+		if (!cq_uses_pad && errno == EOPNOTSUPP)
 			goto cq_ex_not_supported;
 		fprintf(stderr, "Couldn't create CQ\n");
 		return FAILURE;
 	}
+	ctx->poll_cq = poll_cq_ex;
 
 	if (need_recv_cq) {
 		struct ibv_cq_init_attr_ex recv_cq_attr = {
@@ -2073,12 +2184,13 @@ int create_reg_cqs(struct pingpong_context *ctx,
 			.cq_context = NULL,
 			.channel = ctx->recv_channel,
 			.comp_vector = user_param->eq_num,
+			.wc_flags = IBV_WC_STANDARD_FLAGS,
 		};
-		if (ctx->pad != ctx->pd) {
+		if (cq_uses_pad) {
 			recv_cq_attr.parent_domain = ctx->pad;
-			recv_cq_attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
+			recv_cq_attr.comp_mask |= IBV_CQ_INIT_ATTR_MASK_PD;
 		}
-		ctx->recv_cq = ibv_cq_ex_to_cq(ibv_create_cq_ex(ctx->context, &recv_cq_attr));
+		ctx->recv_cq = create_cq_ex(ctx->context, &recv_cq_attr);
 		if (!ctx->recv_cq) {
 			fprintf(stderr, "Couldn't create a receiver CQ\n");
 			return FAILURE;
@@ -4754,6 +4866,18 @@ int ctx_set_credit_wqes(struct pingpong_context *ctx,
 	return 0;
 }
 
+static inline int poll_credits(struct pingpong_context *ctx,
+			       struct perftest_parameters *params,
+			       struct ibv_wc *wc)
+{
+	return ctx_poll_cq(ctx, ctx->send_cq, params->tx_depth, wc);
+}
+
+static inline int poll_credit(struct pingpong_context *ctx, struct ibv_wc *wc)
+{
+	return ctx_poll_cq_fields(ctx, ctx->send_cq, 1, wc, POLL_WC_OPCODE);
+}
+
 static int clean_scq_credit(int send_cnt,struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	int 		i = 0, sne;
@@ -4764,7 +4888,8 @@ static int clean_scq_credit(int send_cnt,struct pingpong_context *ctx,struct per
 
 	ALLOCATE(swc,struct ibv_wc,user_param->tx_depth);
 	do {
-		sne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,swc);
+		sne = poll_credits(
+			ctx, user_param, swc);
 		if (sne > 0) {
 			for (i = 0; i < sne; i++) {
 				if (swc[i].status != IBV_WC_SUCCESS) {
@@ -4813,7 +4938,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 #endif
 
 	/* Clean up the pipe */
-	ne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,wc_for_cleaning);
+	ne = ctx_poll_cq(ctx, ctx->send_cq, user_param->tx_depth,
+			 wc_for_cleaning);
 
 	for (qp_index=0 ; qp_index < num_of_qps ; qp_index++) {
 		/* ask for completion on this wr */
@@ -4839,7 +4965,7 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 
 		do {
 
-			ne = ibv_poll_cq(ctx->send_cq,1,&wc);
+			ne = ctx_poll_cq(ctx, ctx->send_cq, 1, &wc);
 			if (ne > 0) {
 
 				//coverity[uninit_use]
@@ -5060,12 +5186,12 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 				}
 
 				/* Dynamic CQE poll size adaptation */
-				ne = poll_completions(
+				ne = poll_completions(ctx,
 					ctx->send_cq,
 					wc,
 					dyn_ctx,
 					totccnt,
-					&user_param->dynamic_cqe_poll);
+					&user_param->dynamic_cqe_poll, 0);
 
 				if (ne > 0) {
 					for (i = 0; i < ne; i++) {
@@ -5337,12 +5463,12 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 				}
 			}
 
-			ne = poll_completions(
+			ne = poll_completions(ctx,
 				ctx->send_cq,
 				wc,
 				dyn_ctx,
 				totccnt,
-				&user_param->dynamic_cqe_poll);
+				&user_param->dynamic_cqe_poll, 0);
 
 			if (ne > 0) {
 				for (i = 0; i < ne; i++) {
@@ -5455,6 +5581,9 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 	uint32_t	expected_imm_data = htobe32(DEF_IMM);
 	bool			unlimited_repost = user_param->test_type == DURATION ||
 						   (ctx->active_recv_qps && user_param->num_of_qps > 1);
+	uint32_t		recv_wc_fields = POLL_WC_FLAGS |
+						 POLL_WC_QP_NUM |
+						 POLL_WC_OPCODE;
 	uint32_t		recv_offset;
 	uint32_t		data_length;
 	uint64_t		expected_data_addr;
@@ -5475,6 +5604,10 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 		with_imm_data = true;
 		verify_imm_data = IMM_DATA_VERIFIABLE(user_param);
 	}
+	if (validation_is_sync(user_param->data_validation))
+		recv_wc_fields |= POLL_WC_IMM_DATA | POLL_WC_BYTE_LEN;
+	else if (verify_imm_data)
+		recv_wc_fields |= POLL_WC_IMM_DATA;
 
 	ALLOCATE(wc ,struct ibv_wc ,dyn_ctx->config.max);
 	ALLOCATE(swc ,struct ibv_wc ,user_param->tx_depth);
@@ -5520,12 +5653,13 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 				break;
 
 			/* Dynamic CQE poll size adaptation */
-			ne = poll_completions(
+			ne = poll_completions(ctx,
 				ctx->recv_cq,
 				wc,
 				dyn_ctx,
 				rcnt,
-				&user_param->dynamic_cqe_poll);
+				&user_param->dynamic_cqe_poll,
+				recv_wc_fields);
 
 			ne = recv_poll_count(ctx, user_param, tot_iters, rcnt, ne);
 			if (ne > 0) {
@@ -5643,7 +5777,10 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 							ctx->ctrl_buf[qp_index] = rcnt_for_qp[qp_index];
 
 							while (scredit_for_qp[qp_index] == user_param->tx_depth) {
-								sne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,swc);
+								sne =
+								poll_credits(
+								ctx, user_param,
+								swc);
 								if (sne > 0) {
 									for (j = 0; j < sne; j++) {
 										swc_qp_index = get_wr_id_qp_index(swc[j].wr_id);
@@ -5838,12 +5975,12 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 			}
 		}
 		if (totccnt < totscnt) {
-			ne = poll_completions(
+			ne = poll_completions(ctx,
 				ctx->send_cq,
 				wc,
 				dyn_ctx,
 				totccnt,
-				&user_param->dynamic_cqe_poll);
+				&user_param->dynamic_cqe_poll, 0);
 
 			if (ne > 0) {
 
@@ -5955,12 +6092,14 @@ int run_iter_bw_infinitely_server(struct pingpong_context *ctx, struct perftest_
 
 	while (1) {
 
-		ne = poll_completions(
+		ne = poll_completions(ctx,
 			ctx->recv_cq,
 			wc,
 			dyn_ctx,
 			user_param->iters,
-			&user_param->dynamic_cqe_poll);
+			&user_param->dynamic_cqe_poll,
+			POLL_WC_FLAGS | POLL_WC_QP_NUM |
+			(verify_imm_data ? POLL_WC_IMM_DATA : 0));
 
 		if (ne > 0) {
 
@@ -6037,7 +6176,9 @@ int run_iter_bw_infinitely_server(struct pingpong_context *ctx, struct perftest_
 						while (ccnt_for_qp[qp_index] == user_param->tx_depth) {
 							int sne, j = 0, swc_qp_index;
 
-							sne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,swc);
+							sne = poll_credits(
+								ctx, user_param,
+								swc);
 							if (sne > 0) {
 								for (j = 0; j < sne; j++) {
 									swc_qp_index = get_wr_id_qp_index(swc[j].wr_id);
@@ -6239,7 +6380,12 @@ int run_iter_bi(struct pingpong_context *ctx,
 			}
 		}
 
-		recv_ne = ibv_poll_cq(ctx->recv_cq, user_param->rx_depth, wc);
+		recv_ne = ctx_poll_cq_fields(ctx, ctx->recv_cq,
+					     user_param->rx_depth, wc,
+					     POLL_WC_FLAGS | POLL_WC_QP_NUM |
+					     POLL_WC_OPCODE |
+					     (verify_imm_data ?
+					      POLL_WC_IMM_DATA : 0));
 
 		recv_ne = recv_poll_count(ctx, user_param, tot_iters, totrcnt, recv_ne);
 		if (recv_ne > 0) {
@@ -6333,7 +6479,9 @@ int run_iter_bi(struct pingpong_context *ctx,
 						ctx->ctrl_buf[qp_index] = rcnt_for_qp[qp_index];
 
 						while ((ctx->scnt[qp_index] + scredit_for_qp[qp_index]) >= (user_param->tx_depth + ctx->ccnt[qp_index])) {
-							sne = ibv_poll_cq(ctx->send_cq, 1, &credit_wc);
+							sne = poll_credit(
+								ctx,
+								&credit_wc);
 							if (sne > 0) {
 								if (credit_wc.status != IBV_WC_SUCCESS) {
 									fprintf(stderr, "Poll send CQ error status=%u qp %d credit=%lu scredit=%d\n",
@@ -6390,7 +6538,9 @@ int run_iter_bi(struct pingpong_context *ctx,
 			}
 		}
 
-		send_ne = ibv_poll_cq(ctx->send_cq, user_param->cqe_poll, wc_tx);
+		send_ne = ctx_poll_cq_fields(ctx, ctx->send_cq,
+					     user_param->cqe_poll, wc_tx,
+					     POLL_WC_OPCODE);
 
 		if (send_ne > 0) {
 			for (i = 0; i < send_ne; i++) {
@@ -6564,7 +6714,11 @@ int run_iter_lat_write(struct pingpong_context *ctx,struct perftest_parameters *
 
 		if (ccnt < user_param->iters || user_param->test_type == DURATION) {
 
-			do { ne = ibv_poll_cq(ctx->send_cq, 1, &wc); } while (ne == 0 && !(user_param->test_type == DURATION && user_param->state == END_STATE));
+			do {
+				ne = ctx_poll_cq(ctx, ctx->send_cq, 1, &wc);
+			} while (ne == 0 && !(user_param->test_type ==
+				DURATION &&
+					      user_param->state == END_STATE));
 
 			if(ne > 0) {
 
@@ -6630,7 +6784,15 @@ int run_iter_lat_write_imm(struct pingpong_context *ctx,struct perftest_paramete
 			}
 
 			/* Poll for a completion */
-			do { ne = ibv_poll_cq(ctx->recv_cq, 1, &wc); } while (!user_param->use_event && ne == 0 && !(user_param->test_type == DURATION && user_param->state == END_STATE));
+			do {
+				ne = ctx_poll_cq_fields(
+					ctx, ctx->recv_cq, 1, &wc,
+					POLL_WC_FLAGS | POLL_WC_QP_NUM |
+					(verify_imm_data ?
+					 POLL_WC_IMM_DATA : 0));
+			} while (!user_param->use_event && ne == 0 &&
+				 !(user_param->test_type == DURATION &&
+				   user_param->state == END_STATE));
 			if (ne > 0) {
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
@@ -6707,7 +6869,9 @@ int run_iter_lat_write_imm(struct pingpong_context *ctx,struct perftest_paramete
 				}
 			}
 
-			do { ne = ibv_poll_cq(ctx->send_cq, 1, &wc); } while (ne == 0);
+			do {
+				ne = ctx_poll_cq(ctx, ctx->send_cq, 1, &wc);
+			} while (ne == 0);
 
 			if(ne > 0) {
 
@@ -7044,7 +7208,9 @@ int run_iter_lat_write_infinitely(struct pingpong_context *ctx,struct perftest_p
 			break;
 		}
 
-		do { ne = ibv_poll_cq(ctx->send_cq, 1, &wc); } while (ne == 0 && !sigint_flag);
+		do {
+			ne = ctx_poll_cq(ctx, ctx->send_cq, 1, &wc);
+		} while (ne == 0 && !sigint_flag);
 		if (sigint_flag)
 			break;
 
@@ -7111,7 +7277,12 @@ int run_iter_lat_write_imm_infinitely(struct pingpong_context *ctx,struct perfte
 			rcnt++;
 
 			/* The peer may never answer, so the poll gives up on SIGINT. */
-			do { ne = ibv_poll_cq(ctx->recv_cq, 1, &wc); } while (ne == 0 && !sigint_flag);
+			do {
+				ne = ctx_poll_cq_fields(ctx, ctx->recv_cq, 1,
+							&wc,
+							POLL_WC_FLAGS |
+							POLL_WC_QP_NUM);
+			} while (ne == 0 && !sigint_flag);
 			if (sigint_flag)
 				break;
 
@@ -7170,7 +7341,9 @@ int run_iter_lat_write_imm_infinitely(struct pingpong_context *ctx,struct perfte
 			break;
 		}
 
-		do { ne = ibv_poll_cq(ctx->send_cq, 1, &wc); } while (ne == 0 && !sigint_flag);
+		do {
+			ne = ctx_poll_cq(ctx, ctx->send_cq, 1, &wc);
+		} while (ne == 0 && !sigint_flag);
 		if (sigint_flag)
 			break;
 
@@ -7250,7 +7423,7 @@ int run_iter_lat(struct pingpong_context *ctx,struct perftest_parameters *user_p
 		}
 
 		do {
-			ne = ibv_poll_cq(ctx->send_cq, 1, &wc);
+			ne = ctx_poll_cq(ctx, ctx->send_cq, 1, &wc);
 			if(ne > 0) {
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
@@ -7331,7 +7504,11 @@ int run_iter_lat_send(struct pingpong_context *ctx,struct perftest_parameters *u
 				}
 			}
 			do {
-				ne = ibv_poll_cq(ctx->recv_cq,1,&wc);
+				ne = ctx_poll_cq_fields(
+					ctx, ctx->recv_cq, 1, &wc,
+					POLL_WC_FLAGS | POLL_WC_QP_NUM |
+					(verify_imm_data ?
+					 POLL_WC_IMM_DATA : 0));
 				if (user_param->test_type == DURATION && user_param->state == END_STATE)
 					break;
 
@@ -7451,7 +7628,8 @@ int run_iter_lat_send(struct pingpong_context *ctx,struct perftest_parameters *u
 
 				/* wait until you get a cq for the last packet */
 				do {
-					s_ne = ibv_poll_cq(ctx->send_cq, 1, &s_wc);
+					s_ne = ctx_poll_cq(ctx, ctx->send_cq, 1,
+						&s_wc);
 				} while (!user_param->use_event && s_ne == 0);
 
 				if (s_ne < 0) {
@@ -7506,7 +7684,11 @@ int run_iter_lat_burst_server(struct pingpong_context *ctx, struct perftest_para
 	/* main loop for polling */
 	while (rcnt < user_param->iters) {
 
-		ne = ibv_poll_cq(ctx->recv_cq, user_param->burst_size, wc);
+		ne = ctx_poll_cq_fields(ctx, ctx->recv_cq,
+					user_param->burst_size, wc,
+					POLL_WC_FLAGS | POLL_WC_QP_NUM |
+					(verify_imm_data ?
+					 POLL_WC_IMM_DATA : 0));
 		if (ne > 0) {
 			for (i = 0; i < ne; i++) {
 				qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
@@ -7552,7 +7734,7 @@ int run_iter_lat_burst_server(struct pingpong_context *ctx, struct perftest_para
 			free(wc);
 			return FAILURE;
 		}
-		ne = ibv_poll_cq(ctx->send_cq, CTX_POLL_BATCH, wc);
+		ne = ctx_poll_cq(ctx, ctx->send_cq, CTX_POLL_BATCH, wc);
 		if (ne > 0) {
 			for (i = 0; i < ne; i++) {
 				if (wc[i].status != IBV_WC_SUCCESS) {
@@ -7685,7 +7867,11 @@ int run_iter_lat_burst(struct pingpong_context *ctx, struct perftest_parameters 
 		}
 polling:
 		do {
-			ne = ibv_poll_cq(ctx->recv_cq, CTX_POLL_BATCH, wc);
+			ne = ctx_poll_cq_fields(ctx, ctx->recv_cq,
+						CTX_POLL_BATCH, wc,
+						POLL_WC_FLAGS | POLL_WC_QP_NUM |
+						(verify_imm_data ?
+						 POLL_WC_IMM_DATA : 0));
 			if (ne > 0) {
 				for (i = 0; i < ne; i++) {
 					qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
@@ -7722,7 +7908,8 @@ polling:
 				return_value = 1;
 				goto cleaning;
 			}
-			ns = ibv_poll_cq(ctx->send_cq, user_param->burst_size, wc);
+			ns = ctx_poll_cq(ctx, ctx->send_cq,
+				user_param->burst_size, wc);
 			if (ns > 0) {
 				for (i = 0; i < ns; i++) {
 					if (wc[i].status != IBV_WC_SUCCESS) {
