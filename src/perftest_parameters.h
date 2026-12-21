@@ -468,7 +468,8 @@ enum memory_type {
 	MEMORY_MLU,
 	MEMORY_OPENCL,
 	MEMORY_DM,
-	MEMORY_SYSTEM_DMABUF
+	MEMORY_SYSTEM_DMABUF,
+	MEMORY_ZE
 };
 
 enum cuda_mem_type {
@@ -673,6 +674,7 @@ struct perftest_parameters {
 	int				rocm_device_id;
 	char				*rocm_device_bus_id;
 	int				use_rocm_dmabuf;
+	int				ze_device_id;
 	int				neuron_core_id;
 	int				use_neuron_dmabuf;
 	char				*hl_device_bus_id;
