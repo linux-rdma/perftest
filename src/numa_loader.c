@@ -17,7 +17,7 @@ struct bitmask **p_numa_all_nodes                                               
 
 int load_numa_library(void)
 {
-	numa_handle = dlopen("libnuma.so", RTLD_LAZY);
+	numa_handle = dlopen("libnuma.so.1", RTLD_LAZY);
 
 	if (!numa_handle)
 		return -1;
