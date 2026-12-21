@@ -71,7 +71,7 @@ int main(int argc, char *argv[])
 	if (ret_parser) {
 		if (ret_parser != VERSION_EXIT && ret_parser != HELP_EXIT)
 			fprintf(stderr," Parser function exited with Error\n");
-		goto return_error;
+		goto free_devname;
 	}
 
 	if((user_param.connection_type == DC || user_param.use_xrc) && user_param.duplex) {
@@ -82,12 +82,12 @@ int main(int argc, char *argv[])
 	ib_dev = ctx_find_dev(&user_param.ib_devname);
 	if (!ib_dev) {
 		fprintf(stderr," Unable to find the Infiniband/RoCE device\n");
-		goto return_error;
+		goto free_devname;
 	}
 
 	/* Set the affinity to the CPU cores or NUMA node */
 	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
-		goto return_error;
+		goto free_devname;
 	}
 
 	/* Getting the relevant context from the device */
@@ -102,18 +102,21 @@ int main(int argc, char *argv[])
 	if (verify_params_with_device_context(ctx.context, &user_param))
 	{
 		fprintf(stderr, " Couldn't get context for the device\n");
+		ibv_close_device(ctx.context);
 		goto free_devname;
 	}
 
 	/* See if link type is valid and supported. */
 	if (check_link(ctx.context,&user_param)) {
 		fprintf(stderr, " Couldn't get context for the device\n");
+		ibv_close_device(ctx.context);
 		goto free_devname;
 	}
 
 	/* copy the relevant user parameters to the comm struct + creating rdma_cm resources. */
 	if (create_comm_struct(&user_comm,&user_param)) {
 		fprintf(stderr," Unable to create RDMA_CM resources\n");
+		ibv_close_device(ctx.context);
 		goto free_devname;
 	}
 
@@ -127,6 +130,7 @@ int main(int argc, char *argv[])
 	if (establish_connection(&user_comm)) {
 		fprintf(stderr," Unable to init the socket connection\n");
 		dealloc_comm_struct(&user_comm,&user_param);
+		ibv_close_device(ctx.context);
 		goto free_devname;
 	}
 	sleep(1);
@@ -138,17 +142,19 @@ int main(int argc, char *argv[])
 	if (check_mtu(ctx.context,&user_param, &user_comm)) {
 		fprintf(stderr, " Couldn't get context for the device\n");
 		dealloc_comm_struct(&user_comm,&user_param);
+		ibv_close_device(ctx.context);
 		goto free_devname;
 	}
 
-	MAIN_ALLOC(my_dest , struct pingpong_dest , user_param.num_of_qps , free_rdma_params);
+	MAIN_ALLOC(my_dest , struct pingpong_dest , user_param.num_of_qps , close_context_rdma_params);
 	memset(my_dest, 0, sizeof(struct pingpong_dest)*user_param.num_of_qps);
-	MAIN_ALLOC(rem_dest , struct pingpong_dest , user_param.num_of_qps , free_my_dest);
+	MAIN_ALLOC(rem_dest , struct pingpong_dest , user_param.num_of_qps , close_context_my_dest);
 	memset(rem_dest, 0, sizeof(struct pingpong_dest)*user_param.num_of_qps);
 
 	/* Allocating arrays needed for the test. */
 	if(alloc_ctx(&ctx,&user_param)){
 		fprintf(stderr, "Couldn't allocate context\n");
+		ibv_close_device(ctx.context);
 		goto free_mem;
 	}
 
@@ -156,6 +162,7 @@ int main(int argc, char *argv[])
 	if (negotiate_params(&ctx, &user_comm, &user_param)) {
 		fprintf(stderr, " Failed to negotiate parameters\n");
 		dealloc_ctx(&ctx, &user_param);
+		ibv_close_device(ctx.context);
 		goto free_mem;
 	}
 
@@ -174,6 +181,7 @@ int main(int argc, char *argv[])
 		if (ctx_init(&ctx, &user_param)) {
 			fprintf(stderr, " Couldn't create IB resources\n");
 			dealloc_ctx(&ctx, &user_param);
+			ibv_close_device(ctx.context);
 			goto free_mem;
 		}
 	}
@@ -285,7 +293,7 @@ int main(int argc, char *argv[])
 
 		if (validation_is_async(user_param.data_validation) &&
 			data_validation_start(&ctx, &user_param, NULL))
-			goto free_mem;
+			goto destroy_context;
 
 		if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
@@ -451,7 +459,7 @@ int main(int argc, char *argv[])
 		if (validation_is_async(user_param.data_validation) && user_param.duplex &&
 			data_validation_start(&ctx, &user_param,
 				user_param.machine == SERVER ? "SERVER" : "CLIENT"))
-			goto free_mem;
+			goto destroy_context;
 
 		if(user_param.duplex || user_param.verb == WRITE_IMM) {
 			if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
@@ -486,7 +494,7 @@ int main(int argc, char *argv[])
 		if (validation_is_async(user_param.data_validation) && user_param.duplex) {
 			if (ctx_hand_shake(&user_comm, &my_dest[0], &rem_dest[0])) {
 				fprintf(stderr, "Failed to sync before stopping validation\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 			usleep(100000);  /* 100ms delay for validator to drain */
 		}
@@ -617,6 +625,14 @@ int main(int argc, char *argv[])
 	free(user_comm.rdma_params);
 	return SUCCESS;
 
+close_context_rdma_params:
+	ibv_close_device(ctx.context);
+	goto free_rdma_params;
+
+close_context_my_dest:
+	ibv_close_device(ctx.context);
+	goto free_my_dest;
+
 destroy_context:
 	if (validation_is_async(user_param.data_validation))
 		data_validation_destroy(&ctx);
@@ -643,7 +659,6 @@ free_rdma_params:
 	}
 free_devname:
 	free(user_param.ib_devname);
-return_error:
 	//coverity[leaked_storage]
 	return FAILURE;
 }
