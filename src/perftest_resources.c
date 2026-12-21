@@ -8156,6 +8156,9 @@ int rdma_cm_destroy_cma(struct pingpong_context *ctx,
 	char error_message[ERROR_MSG_SIZE] = "";
 	struct cma_node *cm_node;
 
+	if (!ctx->cma_master.nodes)
+		return rc;
+
 	for (i = 0; i < user_param->num_of_qps; i++) {
 		cm_node = &ctx->cma_master.nodes[i];
 		if(cm_node && cm_node->cma_id)
