@@ -403,6 +403,7 @@ enum ctx_device {
 	TCUX1			= 46,
 	TCU1_VF			= 47,
 	TCUX1_VF		= 48,
+	RESNICS_C3000		= 49,
 };
 
 /* Units for rate limiter */
