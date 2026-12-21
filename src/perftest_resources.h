@@ -797,6 +797,10 @@ int run_iter_bw_dv(struct pingpong_context *ctx,struct perftest_parameters *user
  */
 int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_parameters *user_param);
 
+/* Service both SEND directions and report their combined completion rate. */
+int run_iter_bw_bi_infinitely(struct pingpong_context *ctx,
+			     struct perftest_parameters *user_param);
+
 /* run_iter_bw_infinitely_server
  *
  * Description :
