@@ -654,6 +654,18 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf(" Do not exchange versions and MTU with other side \n");
 	}
 
+	if (tst == BW && (verb == WRITE || verb == READ || verb == ATOMIC)) {
+		printf("      --progress_heartbeat ");
+		printf(" Detect a peer that stops completing data operations "
+		       "(SYMMETRIC)\n");
+		printf("      --progress_timeout=<seconds> ");
+		printf(" Progress timeout (default: %d, minimum: %d) "
+		       "(SYMMETRIC)\n",
+		       DEF_PROGRESS_TIMEOUT, MIN_PROGRESS_TIMEOUT);
+		printf("        Peer checks allow two extra heartbeat "
+		       "intervals (up to 10 seconds)\n");
+	}
+
 	if (tst != FS_RATE) {
 		printf("      --force-link=<value> ");
 		printf(" Force the link(s) to a specific type: IB or Ethernet.\n");
@@ -1184,6 +1196,8 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cpu_util_data.enable	= 0;
 	user_param->retry_count			= DEF_RETRY_COUNT;
 	user_param->dont_xchg_versions		= 0;
+	user_param->progress_heartbeat		= 0;
+	user_param->progress_timeout		= DEF_PROGRESS_TIMEOUT;
 	user_param->ipv6			= 0;
 	user_param->ai_family			= AF_INET;
 	user_param->report_per_port		= 0;
@@ -3278,6 +3292,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 {
 	int c,size_len;
 	int size_factor = 1;
+	int progress_timeout_given = 0;
 	static int run_inf_flag = 0;
 	static int report_fmt_flag = 0;
 	static int srq_flag = 0;
@@ -3299,6 +3314,8 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int flow_label_flag = 0;
 	static int retry_count_flag = 0;
 	static int dont_xchg_versions_flag = 0;
+	static int progress_heartbeat_flag = 0;
+	static int progress_timeout_flag = 0;
 	static int use_cuda_flag = 0;
 	static int use_cuda_bus_id_flag = 0;
 	static int use_cuda_dmabuf_flag = 0;
@@ -3512,6 +3529,10 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "flow_label",		.has_arg = 1, .flag = &flow_label_flag, .val = 1},
 			{ .name = "retry_count",	.has_arg = 1, .flag = &retry_count_flag, .val = 1},
 			{ .name = "dont_xchg_versions",	.has_arg = 0, .flag = &dont_xchg_versions_flag, .val = 1},
+			{ .name = "progress_heartbeat", .has_arg = 0,
+			  .flag = &progress_heartbeat_flag, .val = 1},
+			{ .name = "progress_timeout", .has_arg = 1,
+			  .flag = &progress_timeout_flag, .val = 1},
 			{ .name = "payload_file_path",	.has_arg = 1, .flag = &payload_flag, .val = 1},
 			{ .name = "use_cuda",		.has_arg = 1, .flag = &use_cuda_flag, .val = 1},
 			{ .name = "use_cuda_bus_id",	.has_arg = 1, .flag = &use_cuda_bus_id_flag, .val = 1},
@@ -3910,6 +3931,30 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				free(duplicates_checker);
 				return FAILURE;
 			case 0: /* required for long options to work. */
+				if (progress_timeout_flag) {
+					unsigned long timeout;
+
+					errno = 0;
+					timeout = strtoul(optarg,
+							  &not_int_ptr, 0);
+					if (errno || optarg[0] == '-' ||
+					    *not_int_ptr != '\0' ||
+					    timeout < MIN_PROGRESS_TIMEOUT ||
+					    timeout > UINT_MAX) {
+						fprintf(stderr,
+							"Progress "
+							"timeout must "
+							"be %d to "
+							"%u seconds\n",
+							MIN_PROGRESS_TIMEOUT,
+							UINT_MAX);
+						free(duplicates_checker);
+						return FAILURE;
+					}
+					user_param->progress_timeout = timeout;
+					progress_timeout_flag = 0;
+					progress_timeout_given = 1;
+				}
 				#ifdef HAVE_HNSDV
 				if (congest_type_flag) {
 					set_congest_type(&user_param->congest_type, optarg);
@@ -4615,6 +4660,9 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	if (dont_xchg_versions_flag) {
 		user_param->dont_xchg_versions = 1;
 	}
+	if (progress_heartbeat_flag) {
+		user_param->progress_heartbeat = 1;
+	}
 
 	if (disable_pcir_flag) {
 		user_param->disable_pcir = 1;
@@ -4785,6 +4833,24 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	}
 	if (user_param->use_musa_pcie_mapping && !user_param->use_musa_dmabuf) {
 		fprintf(stderr, " MUSA PCIe mapping requires DMA-BUF\n");
+		return FAILURE;
+	}
+	if (progress_timeout_given && !user_param->progress_heartbeat) {
+		fprintf(stderr, "--progress_timeout requires "
+			"--progress_heartbeat\n");
+		return FAILURE;
+	}
+	if (user_param->progress_heartbeat &&
+	    (user_param->tst != BW || user_param->verb == WRITE_IMM ||
+	     (user_param->verb != WRITE && user_param->verb != READ &&
+	      user_param->verb != ATOMIC))) {
+		fprintf(stderr, "--progress_heartbeat is supported only by "
+			"write, read, and atomic bandwidth tests\n");
+		return FAILURE;
+	}
+	if (user_param->progress_heartbeat && user_param->use_event) {
+		fprintf(stderr, "--progress_heartbeat cannot be used with "
+			"--events\n");
 		return FAILURE;
 	}
 	if (optind == argc - 1) {

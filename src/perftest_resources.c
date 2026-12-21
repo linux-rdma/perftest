@@ -31,6 +31,7 @@
 #endif
 
 #include "perftest_resources.h"
+#include "perftest_heartbeat.h"
 #include "raw_ethernet_resources.h"
 #include "host_validation.h"
 #include "mlx5_devx.h"
@@ -4964,6 +4965,10 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	/* main loop for posting */
 	while (totscnt < tot_iters  || totccnt < tot_iters ||
 		(user_param->test_type == DURATION && user_param->state != END_STATE) ) {
+		if (ctx->heartbeat && progress_heartbeat_maybe_tick(ctx)) {
+			return_value = FAILURE;
+			goto cleaning;
+		}
 
 		/* main loop to run over all the qps and post each time n messages */
 		for (index =0 ; index < num_of_qps ; index++) {
@@ -5082,6 +5087,8 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 						}
 						ctx->ccnt[qp_index] += fill;
 						totccnt += fill;
+						if (ctx->heartbeat)
+							add_progress(ctx, fill);
 
 						if (user_param->noPeak == OFF) {
 							if (totccnt > tot_iters)
@@ -5110,6 +5117,8 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 		user_param->tcompleted[0] = get_cycles();
 
 cleaning:
+	if (return_value == FAILURE && ctx->heartbeat)
+		progress_heartbeat_abort(ctx->heartbeat->comm, EIO);
 	free(dyn_ctx);
 	free(wc);
 	return return_value;
@@ -5232,6 +5241,11 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 
 	while (totscnt < tot_iters || totccnt < tot_iters ||
 		(user_param->test_type == DURATION && user_param->state != END_STATE)) {
+
+		if (ctx->heartbeat && progress_heartbeat_maybe_tick(ctx)) {
+			return_value = FAILURE;
+			goto cleaning;
+		}
 
 		for (index = 0; index < num_of_qps; index++) {
 			if (user_param->rate_limit_type == SW_RATE_LIMIT && is_sending_burst == 0) {
@@ -5358,6 +5372,8 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 						fill = user_param->iters - ctx->ccnt[qp_index];
 					}
 					ctx->ccnt[qp_index] += fill;
+					if (ctx->heartbeat)
+						add_progress(ctx, fill);
 					totccnt += fill;
 
 					if (user_param->noPeak == OFF) {
@@ -5387,6 +5403,8 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 cleaning:
 	free(dv_lut);
 	free(dyn_ctx);
+	if (return_value == FAILURE && ctx->heartbeat)
+		progress_heartbeat_abort(ctx->heartbeat->comm, EIO);
 	free(wc);
 	return return_value;
 }
@@ -5778,6 +5796,10 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 
 	/* main loop for posting */
 	while (1) {
+		if (ctx->heartbeat && progress_heartbeat_maybe_tick(ctx)) {
+			return_value = FAILURE;
+			goto cleaning;
+		}
 	/* main loop to run over all the qps and post each time n messages */
 		for (index = 0 ; index < num_of_qps ; index++) {
 
@@ -5857,6 +5879,9 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 					user_param->iters += user_param->cq_mod;
 					totccnt += user_param->cq_mod;
 					ctx->ccnt[qp_index] += user_param->cq_mod;
+					if (ctx->heartbeat)
+						add_progress(ctx,
+							user_param->cq_mod);
 				}
 
 			} else if (ne < 0) {
@@ -5873,6 +5898,8 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 	}
 cleaning:
 	free(dyn_ctx);
+	if (return_value == FAILURE && ctx->heartbeat)
+		progress_heartbeat_abort(ctx->heartbeat->comm, EIO);
 	free(scnt_for_qp);
 	free(wc);
 	return return_value;
