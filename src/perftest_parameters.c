@@ -2709,9 +2709,9 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
-		if (user_param->memory_type != MEMORY_HOST) {
+		if (user_param->memory_type == MEMORY_DM) {
 			printf(RESULT_LINE);
-			fprintf(stderr, "Synchronous data validation is supported only for host memory.\n");
+			fprintf(stderr, " Synchronous data validation is not supported with device memory (--use_ib_dm_dmabuf).\n");
 			exit(1);
 		}
 
