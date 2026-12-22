@@ -459,6 +459,9 @@ Special feature detailed explanation in tests:
           - GPU memory (--use_cuda): Uses a CUDA kernel plugin (libperftest_kernels.so)
             that is auto-detected and built when the CUDA Toolkit is present.
             Use --disable-cudart at configure time to skip it explicitly.
+          - GPU memory (--use_rocm): Uses a HIP kernel linked into the tools,
+            built when configure finds hipcc. Without hipcc the receive slots
+            are copied to host memory and checked there once the run ends.
 
       Build:
           - Host validation is always built (no extra dependencies), and the scan
@@ -467,9 +470,12 @@ Special feature detailed explanation in tests:
             configure builds libperftest_kernels.so automatically.
           - Runtime: perftest loads the GPU plugin via dlopen — binaries run on
             systems without CUDA.
+          - ROCm validation is part of --enable-rocm. The HIP kernel targets
+            the GPU rocm_agent_enumerator reports; name another with
+            --with-rocm-arch=<arch>.
 
       Requirements:
-          - Host memory or --use_cuda
+          - Host memory, --use_cuda or --use_rocm
           - RC connection type (uses RDMA FETCH_AND_ADD for signaling)
           - Bandwidth tests only (ib_write_bw, ib_read_bw)
           - tx_depth >= 32 (-t), must be the same on both sides
@@ -543,6 +549,10 @@ Special feature detailed explanation in tests:
           # GPU memory WRITE validation
           Server: ./ib_write_bw -d mlx5_0 --use_cuda=0 --data_validation -t 128
           Client: ./ib_write_bw -d mlx5_0 --use_cuda=0 --data_validation -t 128 <server_ip>
+
+          # ROCm GPU memory READ validation over DMA-BUF
+          Server: ./ib_read_bw -d mlx5_0 --use_rocm=0 --use_rocm_dmabuf --data_validation -t 128
+          Client: ./ib_read_bw -d mlx5_0 --use_rocm=0 --use_rocm_dmabuf --data_validation -t 128 <server_ip>
 
           # MR with 4GB MTT pages: a >4GB MR on 1GB huge pages, registered at an
           # IOVA that is 4GB but not 8GB aligned (needs a translating IOMMU and a

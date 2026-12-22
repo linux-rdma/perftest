@@ -295,11 +295,10 @@ struct memory_ctx *rocm_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = rocm_memory_copy_host_to_buffer;
 	ctx->base.copy_buffer_to_host = rocm_memory_copy_buffer_to_host;
 	ctx->base.copy_buffer_to_buffer = rocm_memory_copy_buffer_to_buffer;
-	/* Enable ROCm validation when its validator speaks WINDOW. */
-	ctx->base.validation_init = NULL;
-	ctx->base.validation_start = NULL;
-	ctx->base.validation_stop = NULL;
-	ctx->base.validation_destroy = NULL;
+	ctx->base.validation_init = rocm_validation_init;
+	ctx->base.validation_start = rocm_validation_start;
+	ctx->base.validation_stop = rocm_validation_stop;
+	ctx->base.validation_destroy = rocm_validation_destroy;
 	ctx->device_id = params->rocm_device_id;
 	ctx->device_bus_id = params->rocm_device_bus_id;
 	ctx->use_dmabuf = params->use_rocm_dmabuf;

@@ -498,8 +498,8 @@ left out of the validated byte count. Full words identify a unique source
 offset; masked 1-3 byte messages/tails are not globally source-unique.
 Skipped marker generations and a final incomplete chunk have no byte count.
 Works with both host memory (the widest scan path the running CPU
-supports is chosen at startup) and GPU memory (CUDA kernel plugin,
-auto-detected at build time).
+supports is chosen at startup) and GPU memory (CUDA kernel plugin or ROCm
+HIP kernel, each auto-detected at build time).
 tx_depth (-t) must be the same on both server and client (minimum 32).
 Both sides must agree on the payload, so it is negotiated before anything is
 allocated, and a peer that cannot speak it is refused with an explanation
@@ -515,7 +515,7 @@ for how the payload is generated.
 .br
 Requirements (async):
 .br
-  \- Host memory or --use_cuda
+  \- Host memory, --use_cuda or --use_rocm
 .br
   \- RC connection type only
 .br

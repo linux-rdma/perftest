@@ -5,24 +5,10 @@
  * Data validation for ROCm device memory.  See rocm_validation.h for how the
  * live kernel path and the host-staged fallback relate.
  *
- * Buffer layout is the one compute_validation_layout() builds and
- * host_validation.c consumes:
- *
- *   [3 pattern buffers] [markers] [recv_slots] [atomic_returns]
- *
- * with, per QP q and chunk c:
- *
- *   marker index  = q * chunks_per_qp + c           (uint64_t each)
- *   slot base     = recv_slots
- *                   + (q * ops_per_chunk * chunks_per_qp
- *                      + c * ops_per_chunk) * payload_size
- *   chunk bytes   = ops_per_chunk * payload_size
- *   expected byte = validation_cycle_to_pattern(marker - 1)
- *
- * The addressing is duplicated from host_validation.c rather than shared
- * because that file keeps it in a file-scope singleton tied to its thread
- * pool; lifting it out is a bigger change than this needs.  If either side
- * moves, they must move together.
+ * Geometry, payload, triage and verdicts are validation_common.h's, shared
+ * with the host and CUDA validators.  The staged compare below walks a host
+ * copy of the buffer with those same helpers, so a chunk means the same
+ * thing here as it does to the kernel.
  */
 
 #include <stdio.h>
@@ -37,8 +23,11 @@
  */
 #include "rocm_memory.h"
 #include "rocm_validation.h"
-#include "rocm_kernels.h"
 #include <hip/hip_runtime_api.h>
+
+#ifdef HAVE_ROCM_KERNELS
+#include "rocm_kernels.h"
+#endif
 
 #define RVLOG(fmt, ...) \
 	do { if (g_rv.debug) \
@@ -48,95 +37,58 @@
 static struct {
 	int initialized;
 	int debug;
-	void *device_base;      /* start of the validation region in device memory */
-	uint64_t device_span;   /* bytes the staged path copies back at stop */
-	uint64_t markers_offset;
-	uint64_t recv_slots_offset;
-	uint64_t slots_bytes;   /* size of the recv_slots region */
-	uint64_t payload_size;
-	uint32_t ops_per_chunk;
-	uint32_t num_qps;
-	uint32_t chunks_per_qp;
-	int validation_mode;
+	struct validation_config cfg;
+	struct validation_buffer_layout layout;
 	int device_id;
 #ifdef HAVE_ROCM_KERNELS
-	void *persist;          /* non-NULL while the live kernel is running */
+	struct rocm_validation_instance *inst;  /* non-NULL while live */
 #endif
 } g_rv;
 
 int rocm_validation_init(struct memory_ctx *ctx,
-			 const struct rocm_validation_config *cfg)
+			 const struct validation_config *cfg)
 {
+	struct validation_buffer_layout layout;
+
 	if (!ctx || !cfg || !cfg->buffer_base)
 		return -1;
-	if (cfg->payload_size == 0 || cfg->ops_per_chunk == 0 ||
-	    cfg->num_qps == 0 || cfg->chunks_per_qp == 0)
-		return -1;
-
-	memset(&g_rv, 0, sizeof(g_rv));
-	g_rv.debug             = cfg->debug_enabled;
-	g_rv.device_base       = cfg->buffer_base;
-	g_rv.markers_offset    = cfg->markers_offset;
-	g_rv.recv_slots_offset = cfg->recv_slots_offset;
-	g_rv.payload_size      = cfg->payload_size;
-	g_rv.ops_per_chunk     = cfg->ops_per_chunk;
-	g_rv.num_qps           = cfg->num_qps;
-	g_rv.chunks_per_qp     = cfg->chunks_per_qp;
-	g_rv.validation_mode   = cfg->validation_mode;
-	g_rv.device_id         = rocm_memory_device_id(ctx);
 
 	/*
-	 * Stage the whole buffer, as the layout sizes it.
-	 *
-	 * This used to stop at the end of recv_slots, reasoning that
-	 * atomic_returns lies beyond it and is not checked here. That is true
-	 * in WRITE mode and false in READ, where markers_offset *is*
-	 * atomic_returns_offset -- the last region in the layout, past
-	 * recv_slots. Reading the markers then ran one past the allocation and
-	 * fed heap bytes to the comparison as if they were marker epochs,
-	 * which surfaced as a mismatch in the first chunk the traffic never
-	 * reached. Do not re-derive a size the layout already computed.
+	 * Stage the whole buffer, as the layout sizes it. Do not re-derive a
+	 * size the layout already computed: in READ mode the regions the
+	 * check needs are not the ones a WRITE-mode reading would guess.
 	 */
-	uint64_t markers_bytes, markers_end, slots_bytes, slots_end;
-
-	if (validation_safe_mul_u64((uint64_t)cfg->num_qps * cfg->chunks_per_qp,
-				    sizeof(uint64_t), &markers_bytes) != 0)
-		return -1;
-	if (validation_safe_mul_u64(cfg->payload_size, cfg->ops_per_chunk,
-				    &slots_bytes) != 0)
-		return -1;
-	if (validation_safe_mul_u64(slots_bytes, cfg->chunks_per_qp,
-				    &slots_bytes) != 0)
-		return -1;
-	if (validation_safe_mul_u64(slots_bytes, cfg->num_qps,
-				    &slots_bytes) != 0)
+	if (compute_validation_layout(&cfg->geom,
+				      cfg->validation_mode == VALIDATION_MODE_READ,
+				      &layout) != 0)
 		return -1;
 
-	markers_end = cfg->markers_offset + markers_bytes;
-	slots_end = cfg->recv_slots_offset + slots_bytes;
-
-	g_rv.device_span = cfg->buffer_size;
-	g_rv.slots_bytes = slots_bytes;
-
-	if (markers_end < cfg->markers_offset || slots_end < cfg->recv_slots_offset ||
-	    markers_end > g_rv.device_span || slots_end > g_rv.device_span) {
+	if (cfg->markers_offset + layout.markers_size > layout.total_size ||
+	    cfg->recv_slots_offset + layout.recv_slots_size > layout.total_size) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: validation regions do not fit the buffer "
-			"(markers end %llu, slots end %llu, buffer %llu)\n",
-			(unsigned long long)markers_end,
-			(unsigned long long)slots_end,
-			(unsigned long long)g_rv.device_span);
+			"(markers @%llu, slots @%llu, buffer %llu)\n",
+			(unsigned long long)cfg->markers_offset,
+			(unsigned long long)cfg->recv_slots_offset,
+			(unsigned long long)layout.total_size);
 		return -1;
 	}
 
+	memset(&g_rv, 0, sizeof(g_rv));
+	g_rv.debug     = cfg->debug_enabled;
+	g_rv.cfg       = *cfg;
+	g_rv.layout    = layout;
+	g_rv.device_id = rocm_memory_device_id(ctx);
 	g_rv.initialized = 1;
-	RVLOG("init: base=%p span=%llu markers@%llu slots@%llu payload=%llu "
-	      "ops_per_chunk=%u qps=%u chunks_per_qp=%u",
-	      g_rv.device_base, (unsigned long long)g_rv.device_span,
-	      (unsigned long long)g_rv.markers_offset,
-	      (unsigned long long)g_rv.recv_slots_offset,
-	      (unsigned long long)g_rv.payload_size,
-	      g_rv.ops_per_chunk, g_rv.num_qps, g_rv.chunks_per_qp);
+
+	RVLOG("init: base=%p span=%llu markers@%llu slots@%llu msg=%llu "
+	      "ops_per_chunk=%u qps=%u chunks_per_qp=%u dense=%u",
+	      cfg->buffer_base, (unsigned long long)layout.total_size,
+	      (unsigned long long)cfg->markers_offset,
+	      (unsigned long long)cfg->recv_slots_offset,
+	      (unsigned long long)cfg->geom.msg_bytes,
+	      cfg->geom.ops_per_chunk, cfg->geom.num_qps,
+	      cfg->geom.chunks_per_qp, cfg->geom.dense);
 	return 0;
 }
 
@@ -149,9 +101,9 @@ int rocm_validation_start(struct memory_ctx *ctx)
 
 #ifdef HAVE_ROCM_KERNELS
 	/*
-	 * Live validation by default, driven exactly as cuda_memory.c drives
-	 * the CUDA plugin: init the context, then launch 1 monitor block plus
-	 * N validator blocks. PERFTEST_ROCM_VALIDATION=staged selects the host
+	 * Live validation by default, driven as cuda_memory.c drives the CUDA
+	 * plugin: create an instance, then launch 1 monitor block plus N
+	 * validator blocks. PERFTEST_ROCM_VALIDATION=staged selects the host
 	 * compare instead, as does PERFTEST_ROCM_VALIDATION_STAGED=1.
 	 */
 	const char *mode = getenv("PERFTEST_ROCM_VALIDATION");
@@ -159,57 +111,97 @@ int rocm_validation_start(struct memory_ctx *ctx)
 	if ((!mode || !strcmp(mode, "persistent")) &&
 	    !rocm_env_enabled("PERFTEST_ROCM_VALIDATION_STAGED") &&
 	    rocm_kernels_available()) {
-		int rc = rocm_kernel_validation_init(g_rv.device_base,
-						     g_rv.markers_offset,
-						     g_rv.recv_slots_offset,
-						     g_rv.payload_size,
-						     g_rv.ops_per_chunk,
-						     g_rv.num_qps,
-						     g_rv.chunks_per_qp,
-						     g_rv.validation_mode,
-						     g_rv.device_id,
-						     g_rv.debug);
-		if (rc == ROCM_VALIDATION_OK) {
-			/*
-			 * Defaults (0) reproduce the CUDA geometry. A device
-			 * that cannot retire 33 blocks x 1024 spinning
-			 * threads -- a functional simulator, say -- can ask
-			 * for a smaller launch without changing the kernel.
-			 */
-			const char *b = getenv("PERFTEST_ROCM_VALIDATION_BLOCKS");
-			const char *t = getenv("PERFTEST_ROCM_VALIDATION_THREADS");
+		/*
+		 * Defaults (0) let the kernel pick its launch shape. A device
+		 * that cannot retire that many spinning threads -- a
+		 * functional simulator, say -- can ask for a smaller launch
+		 * without changing the kernel.
+		 */
+		const char *b = getenv("PERFTEST_ROCM_VALIDATION_BLOCKS");
+		const char *t = getenv("PERFTEST_ROCM_VALIDATION_THREADS");
+		struct rocm_validation_instance *inst = NULL;
+		int rc;
 
-			rc = rocm_kernel_validation_start(NULL,
-							  b ? atoi(b) : 0,
-							  t ? atoi(t) : 0);
+		rc = rocm_kernel_validation_create(&g_rv.cfg, g_rv.device_id,
+						   b ? atoi(b) : 0,
+						   t ? atoi(t) : 0,
+						   rocm_env_enabled("PERFTEST_ROCM_VALIDATION_FAULT"),
+						   &inst);
+		if (rc == ROCM_VALIDATION_OK) {
+			rc = rocm_kernel_validation_start(inst);
 			if (rc == ROCM_VALIDATION_OK) {
-				g_rv.persist = (void *)1;
+				g_rv.inst = inst;
 				printf(VALIDATION_LOG_PREFIX
 				       " rocm: live GPU validation\n");
 				return 0;
 			}
-			rocm_kernel_validation_destroy();
-			/*
-			 * A geometry the caller asked for and cannot have
-			 * is a usage error, not a device that cannot run
-			 * the kernel. Falling back would quietly run a
-			 * different check from the one requested.
-			 */
-			if (rc == ROCM_VALIDATION_ERR_GEOMETRY)
-				return -1;
+			(void)rocm_kernel_validation_destroy(inst);
 		}
+		/*
+		 * A geometry the caller asked for and cannot have is a usage
+		 * error, not a device that cannot run the kernel. Falling
+		 * back would quietly run a different check from the one
+		 * requested.
+		 */
+		if (rc == ROCM_VALIDATION_ERR_GEOMETRY)
+			return -1;
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: live validation unavailable (%s), falling back\n",
 			rocm_kernel_validation_strerror(rc));
-		g_rv.persist = NULL;
 	}
 #endif
 	return 0;
 }
 
-static int rocm_validation_stop_staged(struct rocm_validation_result *result)
+/* Classify every word of one chunk of the staged copy. */
+static void rocm_staged_triage(const struct validation_geometry *g,
+			       const uint8_t *chunk, uint32_t lap,
+			       uint32_t qp, uint32_t first_slot,
+			       struct validation_triage *t)
 {
+	struct validation_lap_deltas d = validation_lap_deltas_for(g, lap);
+	uint64_t spw = g->slot_stride / 4;
+	uint32_t m;
+
+	validation_triage_init(t);
+
+	for (m = 0; m < g->ops_per_chunk; m++) {
+		const uint8_t *msg = chunk + (uint64_t)m * g->slot_stride;
+		uint32_t first = validation_word_at(g, lap, qp,
+						    first_slot + m, 0);
+
+		validation_triage_words(g, d, (const uint32_t *)msg,
+					g->msg_words, first, m * spw, t);
+		if (g->msg_tail)
+			validation_triage_tail(d,
+				validation_tail_load(msg + g->msg_words * 4ULL),
+				g->msg_tail, first + g->mul * g->msg_words,
+				m * spw + g->msg_words, t);
+	}
+
+	/* The words either side of the first bad one, for the misplacement
+	 * test.  Only a word of the same message qualifies. */
+	if (t->bad.index != UINT64_MAX) {
+		const uint32_t *w = (const uint32_t *)chunk;
+		uint64_t k = t->bad.index % spw;
+
+		if (k + 1 < g->msg_words) {
+			t->bad_next_actual = w[t->bad.index + 1];
+			t->has_bad_next = 1;
+		}
+		if (k > 0) {
+			t->bad_prev_actual = w[t->bad.index - 1];
+			t->has_bad_prev = 1;
+		}
+	}
+}
+
+static int rocm_validation_stop_staged(struct data_validation_result *result)
+{
+	const struct validation_geometry *g = &g_rv.cfg.geom;
+	uint64_t span = g_rv.layout.total_size;
 	uint8_t *host_copy;
+	uint32_t q, c;
 
 	if (!g_rv.initialized || !result)
 		return -1;
@@ -225,18 +217,18 @@ static int rocm_validation_stop_staged(struct rocm_validation_result *result)
 
 	/*
 	 * Allocated here rather than at init: the copy is as large as the
-	 * whole ring, and a run the live kernel validates never needs it.
+	 * whole buffer, and a run the live kernel validates never needs it.
 	 */
-	host_copy = malloc(g_rv.device_span);
+	host_copy = malloc(span);
 	if (!host_copy) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: cannot allocate %llu-byte staging buffer\n",
-			(unsigned long long)g_rv.device_span);
+			(unsigned long long)span);
 		return -1;
 	}
 
-	err = hipMemcpy(host_copy, g_rv.device_base,
-			g_rv.device_span, hipMemcpyDeviceToHost);
+	err = hipMemcpy(host_copy, g_rv.cfg.buffer_base, span,
+			hipMemcpyDeviceToHost);
 	if (err != hipSuccess) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: hipMemcpy(DeviceToHost) failed: %d\n", err);
@@ -248,11 +240,13 @@ static int rocm_validation_stop_staged(struct rocm_validation_result *result)
 	 * Fault injection, for proving the checker can fail. A validator that
 	 * only ever passes is indistinguishable from one that does not look.
 	 * PERFTEST_ROCM_VALIDATION_FAULT=<n> flips n bytes in the staged copy
-	 * -- never in device memory -- before the comparison runs.
+	 * -- never in device memory -- before the comparison runs. (The live
+	 * kernel honours the same switch by holding one chunk to the wrong
+	 * lap; see rocm_kernel_validation_create().)
 	 *
-	 * The flips stay inside recv_slots. In READ mode the markers follow
-	 * that region, and corrupting a marker changes which pattern a chunk
-	 * is expected to hold rather than the payload being checked.
+	 * The flips stay inside the receive ring: corrupting a marker changes
+	 * which lap a chunk is expected to hold rather than the payload being
+	 * checked.
 	 */
 	const char *fault = getenv("PERFTEST_ROCM_VALIDATION_FAULT");
 	if (fault) {
@@ -262,130 +256,90 @@ static int rocm_validation_stop_staged(struct rocm_validation_result *result)
 		for (; flipped < n; flipped++) {
 			uint64_t rel = flipped * 4096;
 
-			if (rel >= g_rv.slots_bytes)
+			if (rel >= g_rv.layout.recv_slots_size)
 				break;
-			host_copy[g_rv.recv_slots_offset + rel] ^= 0xFF;
+			host_copy[g_rv.cfg.recv_slots_offset + rel] ^= 0xFF;
 		}
 		RVLOG("fault injection: flipped %llu byte(s)",
 		      (unsigned long long)flipped);
 	}
 
 	const uint64_t *markers =
-		(const uint64_t *)(host_copy + g_rv.markers_offset);
-	const uint8_t *slots = host_copy + g_rv.recv_slots_offset;
-	const uint64_t chunk_bytes =
-		(uint64_t)g_rv.ops_per_chunk * g_rv.payload_size;
-	const uint64_t slots_per_qp =
-		(uint64_t)g_rv.ops_per_chunk * g_rv.chunks_per_qp;
+		(const uint64_t *)(host_copy + g_rv.cfg.markers_offset);
+	const uint8_t *slots = host_copy + g_rv.cfg.recv_slots_offset;
+	const uint64_t payload = (uint64_t)g->ops_per_chunk * g->msg_bytes;
 
-	uint64_t checked_bytes = 0, checked_chunks = 0, errors = 0;
-	uint64_t races = 0;
-	int first_error_recorded = 0;
-
-	for (uint32_t q = 0; q < g_rv.num_qps; q++) {
-		for (uint32_t c = 0; c < g_rv.chunks_per_qp; c++) {
-			uint64_t marker = markers[q * g_rv.chunks_per_qp + c];
+	for (q = 0; q < g->num_qps; q++) {
+		for (c = 0; c < g->chunks_per_qp; c++) {
+			uint64_t marker = markers[(uint64_t)q * g->chunks_per_qp + c];
+			struct validation_triage t;
+			struct validation_settle s;
 
 			/*
-			 * marker == 0 means the chunk never completed a cycle.
-			 * Skipping is not a pass: if no chunk completed, the
-			 * "checked_chunks == 0" test below fails the run.
+			 * marker == 0 means the chunk never completed a pass.
+			 * Skipping is not a pass: a run in which no chunk
+			 * completed validates nothing, and the caller fails
+			 * it for that.
 			 */
 			if (marker == 0)
 				continue;
 
-			uint8_t want = rocm_validation_cycle_to_pattern(marker - 1);
-			const uint8_t *base = slots +
-				(q * slots_per_qp + (uint64_t)c * g_rv.ops_per_chunk) *
-				g_rv.payload_size;
+			result->markers_hit++;
+
+			rocm_staged_triage(g,
+				slots + (uint64_t)q * g->qp_ring_bytes +
+					(uint64_t)c * g->chunk_bytes,
+				validation_marker_lap(g, marker), q,
+				c * g->ops_per_chunk, &t);
 
 			/*
-			 * First mismatch only, then classify -- the same
-			 * shape the host and CUDA backends use. Checking every
-			 * byte independently is wrong here: a run that stops
-			 * mid-cycle leaves the head of a chunk on the new
-			 * pattern and the tail on the previous one, which is
-			 * an overwrite race, not corruption. The shared
-			 * classifier's epoch guard is what tells them apart.
+			 * This is a snapshot taken after the run: the marker
+			 * cannot move and a second read would see the same
+			 * words. So a chunk the first decision leaves open is
+			 * settled at once, as if its deadline had passed --
+			 * data from the next pass is excused only when the
+			 * predecessor's marker shows the sender had come back
+			 * round, and anything older is a write that never
+			 * landed.
 			 */
-			uint64_t off = 0;
-			int mismatch = 0;
-			for (; off < chunk_bytes; off++) {
-				if (base[off] != want) {
-					mismatch = 1;
-					break;
-				}
+			if (!validation_decide(g, &t, 0, 0, &s))
+				(void)validation_settle_step(&t, 0,
+					validation_pred_reached(g, c, marker,
+						markers[(uint64_t)q * g->chunks_per_qp +
+							validation_pred_chunk(g, c)]),
+					0, UINT64_MAX, &s);
+
+			if (s.verdict == VALIDATION_VERDICT_REAL) {
+				if (!result->errors_found++)
+					validation_fill_error(g, &t, s.kind,
+							      s.age, q, c,
+							      &result->error);
+				RVLOG("real mismatch qp=%u chunk=%u kind=%u",
+				      q, c, (unsigned)s.kind);
+				continue;
 			}
 
-			if (mismatch) {
-				uint8_t fwd[4] = {0, 0, 0, 0};
-				int fwd_valid = (off + 4 < chunk_bytes);
-
-				if (fwd_valid)
-					memcpy(fwd, &base[off + 1], 4);
-
-				/*
-				 * retry_matched = 0: this is a snapshot taken
-				 * after the run, so there is no second read to
-				 * compare against and the STALE branch cannot
-				 * apply.
-				 */
-				enum rocm_validation_mismatch_type kind =
-					rocm_classify_validation_mismatch(off, chunk_bytes,
-									  g_rv.payload_size,
-									  want, base[off],
-									  0, fwd, fwd_valid);
-
-				if (kind == ROCM_VALIDATION_MISMATCH_REAL) {
-					errors++;
-					if (!first_error_recorded) {
-						result->error_qp_id = q;
-						result->error_chunk_id = c;
-						/*
-						 * Chunk-relative, matching the
-						 * live kernel path and
-						 * cuda_kernels.cu. Reporting a
-						 * buffer-relative offset here
-						 * made the two ROCm paths
-						 * disagree about what this
-						 * field means.
-						 */
-						result->error_byte_offset = off;
-						result->error_expected = want;
-						result->error_actual = base[off];
-						first_error_recorded = 1;
-						RVLOG("real mismatch qp=%u chunk=%u off=%llu "
-						      "got=0x%02x want=0x%02x",
-						      q, c, (unsigned long long)off,
-						      base[off], want);
-					}
-				} else {
-					races++;
-					RVLOG("overwrite race qp=%u chunk=%u off=%llu",
-					      q, c, (unsigned long long)off);
-				}
+			if (s.verdict == VALIDATION_VERDICT_UNVERIFIED) {
+				result->unverified_chunks++;
+				result->unverified_bytes += t.nonok_bytes;
+				result->bytes_validated += payload - t.nonok_bytes;
+				RVLOG("unverified qp=%u chunk=%u bytes=%llu",
+				      q, c, (unsigned long long)t.nonok_bytes);
+				continue;
 			}
 
-			checked_bytes += mismatch ? off : chunk_bytes;
-			checked_chunks++;
+			result->bytes_validated += payload;
+			result->chunks_validated++;
 		}
 	}
 
-	result->used_staged_fallback = 1;
-	result->race_overwrites = races;
-	result->bytes_validated = checked_bytes;
-	result->chunks_validated = checked_chunks;
-	result->errors_found = errors;
-	result->passed = (errors == 0 && checked_chunks > 0 && checked_bytes > 0) ? 1 : 0;
-
-	if (checked_chunks == 0)
-		fprintf(stderr, VALIDATION_LOG_PREFIX
-			" rocm: no chunk completed a cycle; nothing validated\n");
+	result->markers_scanned = (uint64_t)g->num_qps * g->chunks_per_qp;
+	result->passed = (result->errors_found == 0) ? 1 : 0;
 
 	RVLOG("stop: chunks=%llu bytes=%llu errors=%llu passed=%d",
-	      (unsigned long long)checked_chunks,
-	      (unsigned long long)checked_bytes,
-	      (unsigned long long)errors, result->passed);
+	      (unsigned long long)result->chunks_validated,
+	      (unsigned long long)result->bytes_validated,
+	      (unsigned long long)result->errors_found, result->passed);
 	free(host_copy);
 	return 0;
 }
@@ -399,8 +353,9 @@ void rocm_validation_destroy(struct memory_ctx *ctx)
 {
 	(void)ctx;
 #ifdef HAVE_ROCM_KERNELS
-	if (g_rv.persist)
-		rocm_kernel_validation_destroy();
+	if (g_rv.inst && rocm_kernel_validation_destroy(g_rv.inst) != 0)
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" rocm: validation kernel could not be stopped\n");
 #endif
 	memset(&g_rv, 0, sizeof(g_rv));
 }
@@ -411,47 +366,48 @@ void rocm_validation_destroy(struct memory_ctx *ctx)
  * struct. The counter set is the CUDA plugin's, so the fields line up one
  * for one with what the CUDA backend reports.
  */
-static int rocm_validation_stop_persistent(struct rocm_validation_result *result)
+static int rocm_validation_stop_persistent(struct data_validation_result *result)
 {
-	uint64_t chunks = 0, bytes = 0, errors = 0;
-	uint64_t scanned = 0, hit = 0, skipped = 0;
-	uint64_t races = 0, retries = 0, qfull = 0, stale = 0;
+	struct rocm_validation_instance *inst = g_rv.inst;
+	struct RocmValidationStats stats;
 	int rc;
 
-	rc = rocm_kernel_validation_stop();
-	g_rv.persist = NULL;
+	rc = rocm_kernel_validation_stop(inst);
 	if (rc != ROCM_VALIDATION_OK) {
+		/* The kernel may still be running: keep the instance, so
+		 * that destroy can refuse to free under it. */
 		fprintf(stderr, VALIDATION_LOG_PREFIX " rocm: stop failed: %s\n",
 			rocm_kernel_validation_strerror(rc));
-		rocm_kernel_validation_destroy();
+		return -1;
+	}
+	g_rv.inst = NULL;
+
+	if (rocm_kernel_validation_get_stats(inst, &stats) != 0) {
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" rocm: cannot read validation stats\n");
+		(void)rocm_kernel_validation_destroy(inst);
 		return -1;
 	}
 
-	rocm_kernel_validation_get_stats(&chunks, &bytes, &errors, &scanned,
-					 &hit, &skipped, &races, &retries,
-					 &qfull, &stale);
+	result->chunks_validated = stats.chunks_validated;
+	result->bytes_validated = stats.bytes_validated;
+	result->errors_found = stats.errors_found;
+	result->markers_scanned = stats.markers_scanned;
+	result->markers_hit = stats.markers_hit;
+	result->skipped_steps = stats.skipped_steps;
+	result->queue_full_drops = stats.queue_full_drops;
+	result->stale_work_skips = stats.stale_work_skips;
+	result->unverified_chunks = stats.unverified_chunks;
+	result->unverified_bytes = stats.unverified_bytes;
+	result->late_writes = stats.late_writes;
+	result->passed = (stats.errors_found == 0) ? 1 : 0;
 
-	result->chunks_validated = chunks;
-	result->bytes_validated = bytes;
-	result->errors_found = errors;
-	result->markers_scanned = scanned;
-	result->markers_hit = hit;
-	result->skipped_steps = skipped;
-	result->race_overwrites = races;
-	result->dma_stale_retries = retries;
-	result->queue_full_drops = qfull;
-	result->stale_work_skips = stale;
-	result->used_staged_fallback = 0;
-	result->passed = (errors == 0 && chunks > 0 && bytes > 0) ? 1 : 0;
+	if (!result->passed &&
+	    rocm_kernel_validation_get_error(inst, &result->error) != 0)
+		fprintf(stderr, VALIDATION_LOG_PREFIX
+			" rocm: cannot read validation error details\n");
 
-	if (errors)
-		rocm_kernel_validation_get_error(&result->error_qp_id,
-						 &result->error_chunk_id,
-						 &result->error_byte_offset,
-						 &result->error_expected,
-						 &result->error_actual);
-
-	rocm_kernel_validation_destroy();
+	(void)rocm_kernel_validation_destroy(inst);
 
 	/*
 	 * A live validator that observed nothing has not passed and has not
@@ -465,9 +421,9 @@ static int rocm_validation_stop_persistent(struct rocm_validation_result *result
 	 * to it rather than returning an empty result, and say so: the run is
 	 * still validated, just not live.
 	 */
-	if (chunks == 0) {
+	if (stats.monitor_detections == 0) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
-			" rocm: live validator saw no completed cycle; "
+			" rocm: live validator saw no completed pass; "
 			"falling back to host-staged compare\n");
 		return rocm_validation_stop_staged(result);
 	}
@@ -478,7 +434,7 @@ static int rocm_validation_stop_persistent(struct rocm_validation_result *result
 #endif /* HAVE_ROCM_KERNELS */
 
 int rocm_validation_stop(struct memory_ctx *ctx,
-			 struct rocm_validation_result *result)
+			 struct data_validation_result *result)
 {
 	(void)ctx;
 
@@ -488,7 +444,7 @@ int rocm_validation_stop(struct memory_ctx *ctx,
 	memset(result, 0, sizeof(*result));
 
 #ifdef HAVE_ROCM_KERNELS
-	if (g_rv.persist)
+	if (g_rv.inst)
 		return rocm_validation_stop_persistent(result);
 #endif
 	/*
