@@ -4788,12 +4788,38 @@ cleaning:
 	return return_value;
 }
 
+#define READ_DRAIN_TIMEOUT_SEC 120
+
+/* One deadline covers the whole drain, even if some QPs still progress. */
+static int check_read_drain(struct timespec *deadline)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+		perror("clock_gettime");
+		return FAILURE;
+	}
+	if (!deadline->tv_sec) {
+		*deadline = now;
+		deadline->tv_sec += READ_DRAIN_TIMEOUT_SEC;
+	}
+	if (now.tv_sec < deadline->tv_sec ||
+	    (now.tv_sec == deadline->tv_sec &&
+	     now.tv_nsec < deadline->tv_nsec))
+		return SUCCESS;
+
+	fprintf(stderr, "Timed out draining READs after %d seconds\n",
+		READ_DRAIN_TIMEOUT_SEC);
+	return FAILURE;
+}
+
 /******************************************************************************
  *
  ******************************************************************************/
 int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	int 			ne,qp_index,warmindex,warmupsession;
+	int			wrs_per_cqe;
 	int 			err = 0;
 	struct ibv_wc 		wc;
 	struct ibv_wc 		*wc_for_cleaning = NULL;
@@ -4805,6 +4831,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 		num_of_qps /= 2;
 
 	warmupsession = (user_param->post_list == 1) ? user_param->tx_depth : user_param->post_list;
+	/* Single WRs are always signaled below. Lists keep their CQ spacing. */
+	wrs_per_cqe = user_param->post_list == 1 ? 1 : user_param->cq_mod;
 	ALLOCATE(wc_for_cleaning,struct ibv_wc,user_param->tx_depth);
 
 #ifdef HAVE_IBV_WR_API
@@ -4816,6 +4844,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 	ne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,wc_for_cleaning);
 
 	for (qp_index=0 ; qp_index < num_of_qps ; qp_index++) {
+		struct timespec deadline = { 0 };
+
 		/* ask for completion on this wr */
 		if (user_param->post_list == 1 && !(ctx->wr[qp_index].send_flags & IBV_SEND_SIGNALED)) {
 			ctx->wr[qp_index].send_flags |= IBV_SEND_SIGNALED;
@@ -4848,9 +4878,11 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 					goto cleaning;
 				}
 
-				warmindex -= user_param->post_list;
+				warmindex -= wrs_per_cqe;
 
-			} else if (ne < 0) {
+			} else if (ne < 0 ||
+				   (user_param->verb == READ &&
+				    check_read_drain(&deadline))) {
 				return_value = FAILURE;
 				goto cleaning;
 			}
