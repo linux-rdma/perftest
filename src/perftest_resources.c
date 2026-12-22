@@ -4788,12 +4788,38 @@ cleaning:
 	return return_value;
 }
 
+#define READ_DRAIN_TIMEOUT_SEC 120
+
+/* One deadline covers the whole drain, even if some QPs still progress. */
+static int check_read_drain(struct timespec *deadline)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+		perror("clock_gettime");
+		return FAILURE;
+	}
+	if (!deadline->tv_sec) {
+		*deadline = now;
+		deadline->tv_sec += READ_DRAIN_TIMEOUT_SEC;
+	}
+	if (now.tv_sec < deadline->tv_sec ||
+	    (now.tv_sec == deadline->tv_sec &&
+	     now.tv_nsec < deadline->tv_nsec))
+		return SUCCESS;
+
+	fprintf(stderr, "Timed out draining READs after %d seconds\n",
+		READ_DRAIN_TIMEOUT_SEC);
+	return FAILURE;
+}
+
 /******************************************************************************
  *
  ******************************************************************************/
 int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	int 			ne,qp_index,warmindex,warmupsession;
+	int			wrs_per_cqe;
 	int 			err = 0;
 	struct ibv_wc 		wc;
 	struct ibv_wc 		*wc_for_cleaning = NULL;
@@ -4805,6 +4831,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 		num_of_qps /= 2;
 
 	warmupsession = (user_param->post_list == 1) ? user_param->tx_depth : user_param->post_list;
+	/* Single WRs are always signaled below. Lists keep their CQ spacing. */
+	wrs_per_cqe = user_param->post_list == 1 ? 1 : user_param->cq_mod;
 	ALLOCATE(wc_for_cleaning,struct ibv_wc,user_param->tx_depth);
 
 #ifdef HAVE_IBV_WR_API
@@ -4816,6 +4844,8 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 	ne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,wc_for_cleaning);
 
 	for (qp_index=0 ; qp_index < num_of_qps ; qp_index++) {
+		struct timespec deadline = { 0 };
+
 		/* ask for completion on this wr */
 		if (user_param->post_list == 1 && !(ctx->wr[qp_index].send_flags & IBV_SEND_SIGNALED)) {
 			ctx->wr[qp_index].send_flags |= IBV_SEND_SIGNALED;
@@ -4848,9 +4878,11 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 					goto cleaning;
 				}
 
-				warmindex -= user_param->post_list;
+				warmindex -= wrs_per_cqe;
 
-			} else if (ne < 0) {
+			} else if (ne < 0 ||
+				   (user_param->verb == READ &&
+				    check_read_drain(&deadline))) {
 				return_value = FAILURE;
 				goto cleaning;
 			}
@@ -4863,11 +4895,23 @@ cleaning:
 	return return_value;
 }
 
+/* SIGALRM can be delivered to a thread other than the polling thread. */
+static atomic_int read_boundary_pending;
+
+static void request_read_boundary(int sig)
+{
+	(void)sig;
+	atomic_store_explicit(&read_boundary_pending, 1, memory_order_relaxed);
+}
+
 /******************************************************************************
  *
  ******************************************************************************/
 int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
+	struct timespec drain_deadline = { 0 };
+	struct sigaction old_alarm;
+	bool defer_alarm = false;
 	uint64_t           	totscnt = 0;
 	uint64_t       	   	totccnt = 0;
 	int                	i = 0;
@@ -4907,7 +4951,24 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	if (user_param->test_type == DURATION) {
 		duration_param=user_param;
 		duration_param->state = START_STATE;
-		signal(SIGALRM, catch_alarm);
+		if (user_param->verb == READ && user_param->cq_mod > 1) {
+			struct sigaction action = {
+				.sa_handler = request_read_boundary,
+				.sa_flags = SA_RESTART,
+			};
+
+			atomic_store_explicit(&read_boundary_pending, 0,
+					      memory_order_relaxed);
+			sigemptyset(&action.sa_mask);
+			if (sigaction(SIGALRM, &action, &old_alarm)) {
+				perror("sigaction");
+				return_value = FAILURE;
+				goto cleaning;
+			}
+			defer_alarm = true;
+		} else {
+			signal(SIGALRM, catch_alarm);
+		}
 		if (user_param->margin > 0 )
 			alarm(user_param->margin);
 		else
@@ -4967,6 +5028,20 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 
 		/* main loop to run over all the qps and post each time n messages */
 		for (index =0 ; index < num_of_qps ; index++) {
+			uint64_t limit = ctx->ccnt[index] +
+					 user_param->tx_depth;
+
+			/* Finish only the current group on each QP. */
+			if (drain_deadline.tv_sec) {
+				uint64_t posted = ctx->scnt[index];
+				int mod = user_param->cq_mod;
+				int tail = posted % mod;
+
+				if (!tail)
+					continue;
+				limit = MIN(limit, posted + mod - tail);
+			}
+
 			if (user_param->rate_limit_type == SW_RATE_LIMIT && is_sending_burst == 0) {
 				if (gap_deadline > get_cycles()) {
 					/* Go right to cq polling until gap time is over. */
@@ -4977,7 +5052,8 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 				burst_iter = 0;
 			}
 			while ((ctx->scnt[index] < user_param->iters || user_param->test_type == DURATION) &&
-					(ctx->scnt[index] + user_param->post_list) <= (user_param->tx_depth + ctx->ccnt[index]) &&
+					ctx->scnt[index] +
+					user_param->post_list <= limit &&
 					!((user_param->rate_limit_type == SW_RATE_LIMIT ) && is_sending_burst == 0)) {
 
 				if (ctx->send_rcredit) {
@@ -5105,6 +5181,24 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 					}
 
 		}
+
+		/*
+		 * Keep the old phase until its last CQE has been counted.
+		 * The trailing margin has no measured work to drain.
+		 */
+		if (defer_alarm && atomic_load_explicit(&read_boundary_pending,
+							memory_order_relaxed)) {
+			if (user_param->state == STOP_SAMPLE_STATE ||
+			    totccnt == totscnt) {
+				drain_deadline.tv_sec = 0;
+				atomic_store_explicit(&read_boundary_pending, 0,
+						      memory_order_relaxed);
+				catch_alarm(0);
+			} else if (check_read_drain(&drain_deadline)) {
+				return_value = FAILURE;
+				goto cleaning;
+			}
+		}
 	}
 	if (user_param->noPeak == ON && user_param->test_type == ITERATIONS)
 		user_param->tcompleted[0] = get_cycles();
@@ -5112,6 +5206,12 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 cleaning:
 	free(dyn_ctx);
 	free(wc);
+	if (defer_alarm) {
+		alarm(0);
+		/* Discard a pending alarm before restoring the old handler. */
+		signal(SIGALRM, SIG_IGN);
+		sigaction(SIGALRM, &old_alarm, NULL);
+	}
 	return return_value;
 }
 
