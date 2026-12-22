@@ -1247,6 +1247,30 @@ static int open_file_write(const char* file_path)
 	return fd;
 }
 
+void write_json_error(const struct perftest_parameters *user_param,
+		      const struct ibv_wc *wc, int connect_errno)
+{
+	int fd;
+
+	if (!user_param || !user_param->out_json)
+		return;
+
+	/* The interval reporter owns the file during an infinite run. */
+	if (wc && user_param->test_method == RUN_INFINITELY)
+		return;
+
+	fd = open_file_write(user_param->out_json_file_name);
+	if (fd < 0)
+		return;
+
+	if (wc)
+		dprintf(fd, "{\"wc_status\":%d,\"wr_id\":%" PRIu64 ",\"vendor_err\":%u}\n",
+			wc->status, wc->wr_id, wc->vendor_err);
+	else
+		dprintf(fd, "{\"connect_errno\":%d}\n", connect_errno);
+	close(fd);
+}
+
 /******************************************************************************
  *
  ******************************************************************************/

@@ -115,14 +115,16 @@ struct ValidationContext;
 /* Vendors IDs */
 #define MLNX_VENDOR_ID 0x02c9
 
-#define NOTIFY_COMP_ERROR_SEND(wc,scnt,ccnt)                     											\
-	{ fprintf(stderr," Completion with error at client\n");      											\
+#define NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,ccnt) \
+	{ write_json_error(user_param, &(wc), 0); \
+	  fprintf(stderr," Completion with error at client\n"); \
 	  fprintf(stderr," Failed status-%s (%d): wr_id %d syndrom 0x%x\n",      								\
 	          ibv_wc_status_str(wc.status),wc.status,(int) wc.wr_id,wc.vendor_err);      					\
 	  fprintf(stderr," scnt=%lu, ccnt=%lu\n",scnt, ccnt); }
 
-#define NOTIFY_COMP_ERROR_RECV(wc,rcnt)                     											    \
-	{ fprintf(stderr," Completion with error at server\n");      											\
+#define NOTIFY_COMP_ERROR_RECV(user_param, wc,rcnt) \
+	{ write_json_error(user_param, &(wc), 0); \
+	  fprintf(stderr," Completion with error at server\n"); \
 	  fprintf(stderr," Failed status-%s (%d): wr_id %d syndrom 0x%x\n",      								\
 	          ibv_wc_status_str(wc.status),wc.status,(int) wc.wr_id,wc.vendor_err);      					\
 	  fprintf(stderr," rcnt=%lu\n",rcnt); }

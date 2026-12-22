@@ -797,6 +797,7 @@ static int ethernet_client_connect(struct perftest_comm *comm) {
     struct sockaddr *source = NULL;
     socklen_t addrlen = 0;
     int sockfd = -1;
+    int connect_errno = 0;
 
     memset(&hints, 0, sizeof hints);
     hints.ai_family   = comm->rdma_params->ai_family;
@@ -826,6 +827,7 @@ static int ethernet_client_connect(struct perftest_comm *comm) {
     }
 
     for (t = res; t; t = t->ai_next) {
+        connect_errno = 0;
         sockfd = socket(t->ai_family, t->ai_socktype, t->ai_protocol);
         if (sockfd >= 0) {
             if (comm->rdma_params->has_source_ip) {
@@ -838,6 +840,7 @@ static int ethernet_client_connect(struct perftest_comm *comm) {
             }
             if (!connect(sockfd, t->ai_addr, t->ai_addrlen))
                 break;
+            connect_errno = errno;
             close(sockfd);
             sockfd = -1;
         }
@@ -848,6 +851,8 @@ static int ethernet_client_connect(struct perftest_comm *comm) {
     if (source) free(source);
 
     if (sockfd < 0) {
+        if (connect_errno)
+            write_json_error(comm->rdma_params, NULL, connect_errno);
         fprintf(stderr, "Couldn't connect to %s:%d\n", comm->rdma_params->servername, comm->rdma_params->port);
         return 1;
     }
@@ -1465,6 +1470,8 @@ int create_comm_struct(struct perftest_comm *comm,
 	comm->rdma_params->use_xrc	   	= user_param->use_xrc;
 	comm->rdma_params->connection_type	= user_param->connection_type;
 	comm->rdma_params->output      		= user_param->output;
+	comm->rdma_params->out_json		= user_param->out_json;
+	comm->rdma_params->out_json_file_name	= user_param->out_json_file_name;
 	comm->rdma_params->report_per_port 	= user_param->report_per_port;
 	comm->rdma_params->retry_count		= user_param->retry_count;
 	comm->rdma_params->qp_timeout		= user_param->qp_timeout;
