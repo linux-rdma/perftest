@@ -195,6 +195,11 @@ many different options and modes.
 .B -Q, --cq-mod
  Generate Cqe only after <--cq-mod> completion.
  Relevant only for bandwidth.
+ In duration mode, ib_read_bw with CQ moderation greater than one finishes
+ each QP's current group and waits for outstanding READs before starting
+ and ending the sample. The reported time includes the final drain.
+ Each boundary has a 120-second timeout across all QPs.
+ This does not apply to asynchronous data validation.
 .TP
 .B --cqe_poll
  Number of CQEs polled per iteration

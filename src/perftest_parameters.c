@@ -1542,8 +1542,19 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		else if (user_param->cq_mod > DISABLED_CQ_MOD_VALUE)
 		{
 			printf(RESULT_LINE);
-			printf("Warning: Large message requested and CQ moderation enabled\n");
-			printf("Warning: It can lead to inaccurate results\n");
+			if (user_param->verb == READ && user_param->tst == BW &&
+			    user_param->test_type == DURATION &&
+			    user_param->test_method == RUN_REGULAR &&
+			    !validation_is_async(user_param->data_validation)) {
+				printf("READ bandwidth includes the time to "
+				       "finish the last CQ group and drain "
+				       "outstanding READs\n");
+			} else {
+				printf("Warning: Large message requested and "
+				       "CQ moderation enabled\n");
+				printf("Warning: It can lead to inaccurate "
+				       "results\n");
+			}
 		}
 	}
 
