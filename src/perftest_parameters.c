@@ -3070,6 +3070,14 @@ static int set_link_layer(struct ibv_context *context, struct perftest_parameter
 		return FAILURE;
 	}
 
+#ifdef IBV_QPF_GRH_REQUIRED
+	/* A port that requires a GRH needs a GID index, as an Ethernet port
+	 * does, so that the GIDs are exchanged and the GRH is filled in.
+	 */
+	if ((port_attr.flags & IBV_QPF_GRH_REQUIRED) && params->gid_index == DEF_GID_INDEX)
+		params->gid_index = 0;
+#endif
+
 	if (params->dualport == ON) {
 		curr_link = params->link_type2;
 		if (ibv_query_port(context, params->ib_port2, &port_attr)) {
@@ -3091,6 +3099,11 @@ static int set_link_layer(struct ibv_context *context, struct perftest_parameter
 			fprintf(stderr, "Link layer on port %d is Unknown\n", params->ib_port2);
 			return FAILURE;
 		}
+
+#ifdef IBV_QPF_GRH_REQUIRED
+		if ((port_attr.flags & IBV_QPF_GRH_REQUIRED) && params->gid_index2 == DEF_GID_INDEX)
+			params->gid_index2 = 0;
+#endif
 	}
 
 	return SUCCESS;
