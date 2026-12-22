@@ -425,8 +425,9 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf(" Set <completion vector> used for events\n");
 	}
 
-	printf("  -f, --margin ");
-	printf(" measure results within margins. (default=2sec) (SYMMETRIC)\n");
+	printf("  -f, --margin=<sec> ");
+	printf(" Exclude this many seconds at each end (SYMMETRIC)\n");
+	printf("      Default is duration / 4, rounded down\n");
 
 	printf("  -F, --CPU-freq ");
 	printf(" Do not show a warning even if cpufreq_ondemand module is loaded, and cpu-freq is not on max.\n");
@@ -506,8 +507,16 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 
 	if (tst == BW ) {
 		printf("  -q, --qp=<num of qp's>  Num of qp's(default %d) (SYMMETRIC)\n", DEF_NUM_QPS);
-		printf("  -Q, --cq-mod ");
-		printf(" Generate Cqe only after <--cq-mod> completion\n");
+		printf("  -Q, --cq-mod=<N> ");
+		printf(" Request a send completion every N work requests\n");
+		if (verb == READ) {
+			printf("      RC duration tests default to N=%d up to "
+			       "%d bytes and N=%d above\n",
+			       DEF_CQ_MOD, MSG_SIZE_CQ_MOD_LIMIT,
+			       DISABLED_CQ_MOD_VALUE);
+			printf("      Without -Q, a post list longer than one "
+			       "sets N to the list length\n");
+		}
 	}
 
 	if (has_recv_comp(verb) && tst != FS_RATE) {
