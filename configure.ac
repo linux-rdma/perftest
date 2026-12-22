@@ -84,6 +84,10 @@ AC_HEADER_STDC
 AC_CHECK_HEADERS([infiniband/verbs.h],,[AC_MSG_ERROR([ibverbs header files not found])])
 AC_CHECK_LIB([ibverbs], [ibv_get_device_list], [], [AC_MSG_ERROR([libibverbs not found])])
 AC_CHECK_LIB([rdmacm], [rdma_create_event_channel], [], AC_MSG_ERROR([librdmacm-devel not found]))
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <rdma/rdma_cma.h>]], [[
+	(void)RDMA_OPTION_ID_ACK_TIMEOUT;
+]])], [AC_DEFINE([HAVE_RDMA_OPTION_ID_ACK_TIMEOUT], [1],
+	[Have the RDMA CM ACK timeout option])])
 AC_CHECK_LIB([ibumad], [umad_init], [LIBUMAD=-libumad], AC_MSG_ERROR([libibumad not found]))
 AC_CHECK_LIB([m], [log], [LIBMATH=-lm], AC_MSG_ERROR([libm not found]))
 
@@ -413,6 +417,17 @@ AM_CONDITIONAL([HAVE_EX_ODP],[test "x$HAVE_EX_ODP" = "xyes"])
 if [test $HAVE_EX_ODP = yes] && [test $HAVE_EX = yes]; then
         AC_DEFINE([HAVE_EX_ODP], [1], [Have Extended  ODP support])
 fi
+
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <infiniband/verbs.h>]], [[
+	(void)IBV_ODP_SUPPORT_SRQ_RECV;
+]])], [AC_DEFINE([HAVE_ODP_SRQ_RECV], [1],
+	[Have ODP support for SRQ receives])])
+
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <infiniband/verbs.h>]], [[
+	struct ibv_device_attr_ex attr;
+	(void)sizeof(attr.xrc_odp_caps);
+]])], [AC_DEFINE([HAVE_XRC_ODP_CAPS], [1],
+	[Have ODP capabilities for XRC])])
 
 AC_CHECK_LIB([dl], [dlclose],
     [AC_MSG_RESULT([libdl found])
@@ -764,6 +779,15 @@ if [test $HAVE_CQ_EX = yes] && [test $USE_CQ_EX = yes]; then
 else
 	HAVE_CQ_EX=no
 fi
+
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <infiniband/verbs.h>]], [[
+	struct ibv_cq_init_attr_ex attr;
+
+	attr.parent_domain = NULL;
+	attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
+	(void)attr;
+]])], [AC_DEFINE([HAVE_CQ_EX_PD], [1],
+	[Have CQ parent domain support])])
 
 AC_TRY_LINK([#include <infiniband/verbs.h>],
 	[ibv_alloc_td], [HAVE_TD_API=yes], [HAVE_TD_API=no])

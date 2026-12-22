@@ -541,6 +541,10 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 
 	printf("  -u, --qp-timeout=<timeout> ");
 	printf(" QP timeout, timeout value is 4 usec * 2 ^(timeout), default %d\n",DEF_QP_TIME);
+#ifndef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
+	if (connection_type != RawEth)
+		printf("      -R uses the CM default and rejects -u\n");
+#endif
 
 	if (tst == LAT || tst == LAT_BY_BW || tst == FS_RATE) {
 		printf("  -U, --report-unsorted ");
@@ -3420,6 +3424,9 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	char *not_int_ptr = NULL;
 
 	int *duplicates_checker = NULL;
+#ifndef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
+	bool qp_timeout_set = false;
+#endif
 
 	init_perftest_params(user_param);
 
@@ -3668,7 +3675,13 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			case 't': CHECK_VALUE_IN_RANGE(user_param->tx_depth,int,MIN_TX,MAX_TX,"Tx depth",not_int_ptr); break;
 			case 'T': CHECK_VALUE_IN_RANGE(user_param->tos,int,MIN_TOS,MAX_TOS,"TOS",not_int_ptr); break;
 			case 'L': CHECK_VALUE_IN_RANGE(user_param->hop_limit,int,MIN_HOP_LIMIT,MAX_HOP_LIMIT,"Hop Limit",not_int_ptr); break;
-			case 'u': CHECK_VALUE(user_param->qp_timeout,uint8_t,"QP Timeout",not_int_ptr); break;
+			case 'u':
+				CHECK_VALUE(user_param->qp_timeout, uint8_t,
+					    "QP Timeout", not_int_ptr);
+#ifndef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
+				qp_timeout_set = true;
+#endif
+				break;
 			case 'S': CHECK_VALUE(user_param->sl,uint8_t,"Service Level",not_int_ptr);
 				  if (user_param->sl > MAX_SL) {
 					  fprintf(stderr," Only %d Service levels\n",MAX_SL);
@@ -4553,6 +4566,15 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 
 	}
 	free(duplicates_checker);
+
+#ifndef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
+	if (user_param->work_rdma_cm && qp_timeout_set) {
+		fprintf(stderr, "This build cannot set the RDMA CM ACK "
+			"timeout with -R (--rdma_cm). Omit -u (--qp-timeout) "
+			"to use the CM default.\n");
+		return FAILURE;
+	}
+#endif
 
 	if (disable_numa_flag) {
 		user_param->disable_numa = 1;
