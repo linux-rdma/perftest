@@ -900,6 +900,9 @@ int check_link_and_mtu(struct ibv_context *context,struct perftest_parameters *u
  */
 void ctx_print_test_info(struct perftest_parameters *user_param);
 
+void write_json_error(const struct perftest_parameters *user_param,
+		      const struct ibv_wc *wc, int connect_errno);
+
 /* print_report_bw
  *
  * Description : Calculate the peak and average throughput of the BW test.
