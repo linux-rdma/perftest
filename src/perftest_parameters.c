@@ -1143,7 +1143,7 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cuda_mem_type       = CUDA_MEM_AUTO;
 	user_param->rocm_device_id	= 0;
 	user_param->rocm_device_bus_id	= NULL;
-	user_param->rocm_mem_type	= ROCM_MEM_DEVICE;
+	user_param->rocm_mem_type	= ROCM_MEM_AUTO;
 	user_param->neuron_core_id	= 0;
 	user_param->mlu_device_id	= 0;
 	user_param->use_mlu_dmabuf	= 0;
@@ -4128,6 +4128,11 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					use_rocm_dmabuf_flag = 0;
 				}
 				if (rocm_mem_type_flag) {
+					if (!rocm_memory_supported()) {
+						fprintf(stderr, "--rocm_mem_type requires a build with ROCm support\n");
+						free(duplicates_checker);
+						return FAILURE;
+					}
 					if (!strcmp(optarg, "device"))
 						user_param->rocm_mem_type = ROCM_MEM_DEVICE;
 					else if (!strcmp(optarg, "fine"))
@@ -4138,6 +4143,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 						user_param->rocm_mem_type = ROCM_MEM_MANAGED;
 					else {
 						fprintf(stderr, "invalid ROCm memory type '%s', expected device, fine, host or managed\n", optarg);
+						free(duplicates_checker);
 						return FAILURE;
 					}
 					rocm_mem_type_flag = 0;
@@ -4781,13 +4787,19 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 		fprintf(stderr, "ROCm DMA-BUF cannot be used without ROCm\n");
 		return FAILURE;
 	}
-	if (user_param->rocm_mem_type != ROCM_MEM_DEVICE && user_param->memory_type != MEMORY_ROCM) {
+	if (user_param->rocm_mem_type != ROCM_MEM_AUTO && user_param->memory_type != MEMORY_ROCM) {
 		fprintf(stderr, "--rocm_mem_type cannot be used without --use_rocm or --use_rocm_bus_id\n");
 		return FAILURE;
 	}
+	/* Resolve the type before the DMA-BUF check, so selecting host memory
+	 * through PERFTEST_ROCM_HOST_ALLOC=1 is rejected the same way as
+	 * --rocm_mem_type=host. An explicit --rocm_mem_type wins over the variable. */
+	if (user_param->memory_type == MEMORY_ROCM && user_param->rocm_mem_type == ROCM_MEM_AUTO)
+		user_param->rocm_mem_type = rocm_env_enabled("PERFTEST_ROCM_HOST_ALLOC") ?
+					    ROCM_MEM_HOST : ROCM_MEM_DEVICE;
 	if (user_param->use_rocm_dmabuf &&
 	    (user_param->rocm_mem_type == ROCM_MEM_HOST || user_param->rocm_mem_type == ROCM_MEM_MANAGED)) {
-		fprintf(stderr, "--rocm_mem_type=host and managed cannot be exported as DMA-BUF; do not combine them with --use_rocm_dmabuf\n");
+		fprintf(stderr, "host and managed ROCm memory cannot be exported as DMA-BUF; do not combine them (--rocm_mem_type=host/managed or PERFTEST_ROCM_HOST_ALLOC=1) with --use_rocm_dmabuf\n");
 		return FAILURE;
 	}
 	if (user_param->use_neuron_dmabuf && user_param->memory_type != MEMORY_NEURON) {

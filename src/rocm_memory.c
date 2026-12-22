@@ -200,8 +200,16 @@ int rocm_memory_allocate_buffer(struct memory_ctx *ctx, int alignment, uint64_t 
 	 * peer-to-peer. */
 	int mem_type = rocm_ctx->mem_type;
 
-	if (mem_type == ROCM_MEM_DEVICE && rocm_env_enabled("PERFTEST_ROCM_HOST_ALLOC"))
-		mem_type = ROCM_MEM_HOST;
+	/* parser() resolves ROCM_MEM_AUTO; this only covers a caller that did not go through it. */
+	if (mem_type == ROCM_MEM_AUTO)
+		mem_type = rocm_env_enabled("PERFTEST_ROCM_HOST_ALLOC") ? ROCM_MEM_HOST : ROCM_MEM_DEVICE;
+
+	/* Host and managed memory have no dma_buf export; say so here rather than
+	 * failing later in hsa_amd_portable_export_dmabuf() with a kernel-support message. */
+	if (rocm_ctx->use_dmabuf && (mem_type == ROCM_MEM_HOST || mem_type == ROCM_MEM_MANAGED)) {
+		fprintf(stderr, "host and managed ROCm memory cannot be exported as DMA-BUF; do not combine them with --use_rocm_dmabuf\n");
+		return FAILURE;
+	}
 
 	rocm_ctx->host_alloc = false;
 	switch (mem_type) {

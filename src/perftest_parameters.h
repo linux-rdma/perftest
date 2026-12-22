@@ -475,7 +475,8 @@ enum rocm_mem_type {
 	ROCM_MEM_FINE_GRAINED,	/* hipExtMallocWithFlags(hipDeviceMallocFinegrained) */
 	ROCM_MEM_HOST,		/* hipHostMalloc(): pinned, host-mapped system memory */
 	ROCM_MEM_MANAGED,	/* hipMallocManaged() */
-	ROCM_MEM_TYPES
+	ROCM_MEM_TYPES,
+	ROCM_MEM_AUTO = ROCM_MEM_TYPES	/* not given: device, or host if PERFTEST_ROCM_HOST_ALLOC=1 */
 };
 
 enum cuda_mem_type {
