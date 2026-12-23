@@ -403,9 +403,12 @@ static int rocm_validation_stop_persistent(struct data_validation_result *result
 	result->passed = (stats.errors_found == 0) ? 1 : 0;
 
 	if (!result->passed &&
-	    rocm_kernel_validation_get_error(inst, &result->error) != 0)
+	    rocm_kernel_validation_get_error(inst, &result->error) != 0) {
 		fprintf(stderr, VALIDATION_LOG_PREFIX
 			" rocm: cannot read validation error details\n");
+		(void)rocm_kernel_validation_destroy(inst);
+		return -1;
+	}
 
 	(void)rocm_kernel_validation_destroy(inst);
 

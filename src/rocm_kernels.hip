@@ -937,32 +937,50 @@ static void free_instance_memory(struct rocm_validation_instance *c)
 static hipError_t reset_instance_state(struct rocm_validation_instance *c)
 {
 	struct RocmValidationWorkQueue q;
-	hipError_t err;
+	hipError_t err, sync_err;
 
 	memset(&q, 0, sizeof(q));
 	q.capacity = c->queue_capacity;
 	q.mask = c->queue_capacity - 1u;
 	q.slots = c->d_work_slots;
 
-	err = hipMemcpy(c->d_work_queue, &q, sizeof(q), hipMemcpyHostToDevice);
+	/*
+	 * On the instance's stream, not the default one: that stream is
+	 * non-blocking, so nothing orders the kernel launched on it after a
+	 * default-stream copy or memset, and the monitor could start on state
+	 * that is not yet zero. Wait for all of it even after a failure, since
+	 * q lives on this stack.
+	 */
+	err = hipMemcpyAsync(c->d_work_queue, &q, sizeof(q),
+			     hipMemcpyHostToDevice, c->stream);
 	if (err == hipSuccess)
-		err = hipMemcpy(c->d_work_slots, c->h_work_slots,
-				(size_t)c->queue_capacity *
-				sizeof(struct RocmValidationWorkSlot),
-				hipMemcpyHostToDevice);
+		err = hipMemcpyAsync(c->d_work_slots, c->h_work_slots,
+				     (size_t)c->queue_capacity *
+				     sizeof(struct RocmValidationWorkSlot),
+				     hipMemcpyHostToDevice, c->stream);
 	if (err == hipSuccess)
-		err = hipMemset(c->d_marker_last_seen, 0,
-				(size_t)c->params.geom.num_qps *
-				c->params.geom.chunks_per_qp * sizeof(uint64_t));
+		err = hipMemsetAsync(c->d_marker_last_seen, 0,
+				     (size_t)c->params.geom.num_qps *
+				     c->params.geom.chunks_per_qp *
+				     sizeof(uint64_t), c->stream);
 	if (err == hipSuccess)
-		err = hipMemset(c->d_error_info, 0,
-				sizeof(struct validation_error_info));
+		err = hipMemsetAsync(c->d_error_info, 0,
+				     sizeof(struct validation_error_info),
+				     c->stream);
 	if (err == hipSuccess)
-		err = hipMemset(c->d_stats, 0, sizeof(struct RocmValidationStats));
+		err = hipMemsetAsync(c->d_stats, 0,
+				     sizeof(struct RocmValidationStats),
+				     c->stream);
 	if (err == hipSuccess)
-		err = hipMemset(c->d_validation_failed, 0, sizeof(uint32_t));
+		err = hipMemsetAsync(c->d_validation_failed, 0,
+				     sizeof(uint32_t), c->stream);
 	if (err == hipSuccess)
-		err = hipMemset(c->d_monitor_done, 0, sizeof(uint32_t));
+		err = hipMemsetAsync(c->d_monitor_done, 0, sizeof(uint32_t),
+				     c->stream);
+
+	sync_err = hipStreamSynchronize(c->stream);
+	if (err == hipSuccess)
+		err = sync_err;
 	if (err != hipSuccess)
 		return err;
 
