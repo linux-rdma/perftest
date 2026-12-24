@@ -5488,7 +5488,7 @@ void write_report_lat_to_file(int out_json_fd, struct perftest_parameters *user_
 				(unsigned long)user_param->size,
 				user_param->iters,
 				delta[0] / cycles_rtt_quotient,
-				delta[measure_cnt] / cycles_rtt_quotient,
+				delta[measure_cnt - 1] / cycles_rtt_quotient,
 				latency,
 				average,
 				stdev,
@@ -5519,6 +5519,10 @@ void print_report_lat (struct perftest_parameters *user_param)
 	int measure_cnt;
 
 	measure_cnt = (user_param->tst == LAT) ? user_param->iters - 1 : (user_param->iters) / user_param->reply_every;
+	if (measure_cnt <= LAT_MEASURE_TAIL) {
+		fprintf(stderr, "Not enough latency samples to exclude the two largest values\n");
+		exit(1);
+	}
 	rtt_factor = (user_param->verb == READ || user_param->verb == ATOMIC) ? 1 : 2;
 	ALLOCATE(delta, cycles_t, measure_cnt);
 
@@ -5584,8 +5588,9 @@ void print_report_lat (struct perftest_parameters *user_param)
 
 	latency = median / cycles_rtt_quotient;
 	stdev = sqrt(stdev_sum / measure_cnt);
-	iters_99 = ceil((measure_cnt) * 0.99);
-	iters_99_9 = ceil((measure_cnt) * 0.999);
+	/* Convert nearest ranks to zero-based indices. */
+	iters_99 = ceil(measure_cnt * 0.99) - 1;
+	iters_99_9 = ceil(measure_cnt * 0.999) - 1;
 
 	if(user_param->out_json) {
 		int out_json_fd = open_file_write(user_param->out_json_file_name);
@@ -5606,7 +5611,7 @@ void print_report_lat (struct perftest_parameters *user_param)
 				(unsigned long)user_param->size,
 				user_param->iters,
 				delta[0] / cycles_rtt_quotient,
-				delta[measure_cnt] / cycles_rtt_quotient,
+				delta[measure_cnt - 1] / cycles_rtt_quotient,
 				latency,
 				average,
 				stdev,
