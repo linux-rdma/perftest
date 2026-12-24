@@ -47,7 +47,7 @@ libperftest_a_SOURCES += src/cuda_memory.c src/cuda_loader.h src/cuda_loader.c
 endif
 
 if SUPA
-libperftest_a_SOURCES += src/supa_memory.c
+libperftest_a_SOURCES += src/supa_memory.c src/supa_loader.h src/supa_loader.c
 endif
 
 if MUSA
