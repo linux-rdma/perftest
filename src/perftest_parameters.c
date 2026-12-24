@@ -5563,9 +5563,9 @@ void print_report_lat (struct perftest_parameters *user_param)
 
 	/* Calculate stdev by variance*/
 	for (i = 0; i < measure_cnt; ++i) {
-		int temp_var = average - (delta[i] / cycles_rtt_quotient);
-		int pow_var = pow(temp_var, 2 );
-		stdev_sum += pow_var;
+		double diff = delta[i] / cycles_rtt_quotient - average;
+
+		stdev_sum += diff * diff;
 	}
 
 	if (user_param->r_flag->histogram) {
