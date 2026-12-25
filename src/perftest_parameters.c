@@ -2427,7 +2427,8 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		}
 	}
 
-	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA) &&
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA ||
+	     user_param->memory_type == MEMORY_SUPA) &&
 	    user_param->tst == LAT && user_param->verb == WRITE) {
 		printf(RESULT_LINE);
 		fprintf(stderr, "Perftest doesn't support device memory latency test with write (without immediate) verb; use --write_with_imm\n");
@@ -2438,7 +2439,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	 * which is not CPU accessible for device memory, or a plain IOVA with --mr_iova.
 	 */
 	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_MLU ||
-	     user_param->memory_type == MEMORY_DM || user_param->use_mr_iova) &&
+	     user_param->memory_type == MEMORY_SUPA || user_param->memory_type == MEMORY_DM || user_param->use_mr_iova) &&
 	    (user_param->verb == SEND || user_param->verb == SEND_IMM) &&
 	    (user_param->size <= 64 || user_param->test_method == RUN_ALL)) {
 		printf(RESULT_LINE);
@@ -2447,22 +2448,11 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 	}
 
-	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA) &&
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA ||
+	     user_param->memory_type == MEMORY_SUPA) &&
 	    (int)user_param->size <= user_param->inline_size) {
 		printf(RESULT_LINE);
 		fprintf(stderr,"Perftest doesn't support device memory tests with inline messages\n");
-		exit(1);
-	}
-
-	if (user_param->memory_type == MEMORY_SUPA && user_param->tst == LAT && user_param->verb == WRITE) {
-		printf(RESULT_LINE);
-		fprintf(stderr,"Perftest doesn't support SUPA latency test with write (without immediate) verb\n");
-		exit(1);
-	}
-
-	if (user_param->memory_type == MEMORY_SUPA && (int)user_param->size <= user_param->inline_size) {
-		printf(RESULT_LINE);
-		fprintf(stderr,"Perftest doesn't support SUPA tests with inline messages\n");
 		exit(1);
 	}
 
@@ -5066,6 +5056,8 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 	if (user_param->use_rdma_cm)
 		temp = 1;
 
+	if (supa_memory_supported())
+		printf(" Use SUPA memory : %s\n", user_param->memory_type == MEMORY_SUPA ? "ON" : "OFF");
 	if (rocm_memory_supported())
 		printf(" Use ROCm memory : %s\n", user_param->memory_type == MEMORY_ROCM ? "ON" : "OFF");
 	if (musa_memory_supported())
@@ -5341,6 +5333,7 @@ static void write_test_info_to_file(int out_json_fds, struct perftest_parameters
 	if (user_param->use_rdma_cm)
 		temp = 1;
 
+	dprintf(out_json_fds, "\"Use_SUPA_memory\": \"%s\",\n", user_param->memory_type == MEMORY_SUPA ? "ON" : "OFF");
 	dprintf(out_json_fds, "\"Use_ROCm_memory\": \"%s\",\n", user_param->memory_type == MEMORY_ROCM ? "ON" : "OFF");
 	dprintf(out_json_fds, "\"Use_MUSA_memory\": \"%s\",\n", user_param->memory_type == MEMORY_MUSA ? "ON" : "OFF");
 
