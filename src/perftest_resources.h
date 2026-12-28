@@ -438,6 +438,10 @@ struct ibv_device* ctx_find_dev(char **ib_devname);
  */
 int set_process_affinity(const char *dev_path, struct perftest_parameters *user_param);
 
+/* NUMA node of an IB device, read from <ibdev_path>/device/numa_node.
+ * Returns -1 when it is unknown. */
+int get_device_numa_node(const char *dev_path);
+
 /* ctx_open_device
  *
  * Description : Open context for the device ib_dev

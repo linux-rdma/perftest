@@ -59,7 +59,9 @@ int load_cuda_function(void **func_ptr, const char *func_name, int version) {
 }
 
 int load_cuda_library(void) {
-    cuda_handle = dlopen("libcuda.so", RTLD_LAZY);
+    cuda_handle = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!cuda_handle)
+        cuda_handle = dlopen("libcuda.so", RTLD_LAZY);
     if (!cuda_handle) {
         fprintf(stderr, "dlerror: %s\n", dlerror());
         return -1;
@@ -196,7 +198,8 @@ void unload_cudart_library(void) {
 /* Kernel Plugin dynamic loading */
 static void *kernel_plugin_handle = NULL;
 
-validation_init_fn p_validation_init = NULL;
+perftest_kernel_abi_fn p_kernel_abi = NULL;
+validation_create_fn p_validation_create = NULL;
 validation_start_fn p_validation_start = NULL;
 validation_stop_fn p_validation_stop = NULL;
 validation_destroy_fn p_validation_destroy = NULL;
@@ -206,11 +209,11 @@ validation_get_error_fn p_validation_get_error = NULL;
 touch_gpu_pages_fn p_touch_gpu_pages = NULL;
 init_gpu_stop_flag_fn p_init_gpu_stop_flag = NULL;
 
-validation_strerror_fn p_validation_strerror = NULL;
 validation_is_running_fn p_validation_is_running = NULL;
-validation_check_status_fn p_validation_check_status = NULL;
 
 int load_kernel_plugin(void) {
+    const struct perftest_kernel_abi *abi;
+
     if (kernel_plugin_handle)
         return 0;
 
@@ -235,7 +238,32 @@ int load_kernel_plugin(void) {
         return -1;
     }
 
-    p_validation_init = dlsym(kernel_plugin_handle, "validation_init");
+    p_kernel_abi = dlsym(kernel_plugin_handle, "perftest_kernel_abi");
+    if (!p_kernel_abi) {
+        fprintf(stderr, "Kernel plugin predates the versioned plugin interface;"
+                " reinstall libperftest_kernels.so from this build\n");
+        unload_kernel_plugin();
+        return -1;
+    }
+
+    abi = p_kernel_abi();
+    if (!abi || abi->abi_version != PERFTEST_KERNEL_ABI_VERSION ||
+        abi->abi_bytes != sizeof(*abi) ||
+        abi->config_bytes != sizeof(struct validation_config) ||
+        abi->geometry_bytes != sizeof(struct validation_geometry) ||
+        abi->error_info_bytes != sizeof(struct validation_error_info) ||
+        abi->stats_bytes != sizeof(struct ValidationStats) ||
+        abi->window_version != VALIDATION_WINDOW_VERSION ||
+        !(abi->caps & VALIDATION_CAP_WINDOW)) {
+        fprintf(stderr, "Kernel plugin does not match this build"
+                " (plugin ABI %u, expected %u); reinstall"
+                " libperftest_kernels.so\n",
+                abi ? abi->abi_version : 0u, PERFTEST_KERNEL_ABI_VERSION);
+        unload_kernel_plugin();
+        return -1;
+    }
+
+    p_validation_create = dlsym(kernel_plugin_handle, "validation_create");
     p_validation_start = dlsym(kernel_plugin_handle, "validation_start");
     p_validation_stop = dlsym(kernel_plugin_handle, "validation_stop");
     p_validation_destroy = dlsym(kernel_plugin_handle, "validation_destroy");
@@ -245,11 +273,9 @@ int load_kernel_plugin(void) {
     p_touch_gpu_pages = dlsym(kernel_plugin_handle, "touch_gpu_pages");
     p_init_gpu_stop_flag = dlsym(kernel_plugin_handle, "init_gpu_stop_flag");
 
-    p_validation_strerror = dlsym(kernel_plugin_handle, "validation_strerror");
     p_validation_is_running = dlsym(kernel_plugin_handle, "validation_is_running");
-    p_validation_check_status = dlsym(kernel_plugin_handle, "validation_check_status");
 
-    if (!p_validation_init || !p_validation_start ||
+    if (!p_validation_create || !p_validation_start ||
         !p_validation_stop || !p_validation_destroy ||
         !p_validation_get_stats || !p_validation_get_error) {
         fprintf(stderr, "Failed to load required kernel plugin symbols\n");
@@ -270,7 +296,8 @@ void unload_kernel_plugin(void) {
         dlclose(kernel_plugin_handle);
         kernel_plugin_handle = NULL;
     }
-    p_validation_init = NULL;
+    p_kernel_abi = NULL;
+    p_validation_create = NULL;
     p_validation_start = NULL;
     p_validation_stop = NULL;
     p_validation_destroy = NULL;
@@ -278,7 +305,5 @@ void unload_kernel_plugin(void) {
     p_validation_get_error = NULL;
     p_touch_gpu_pages = NULL;
     p_init_gpu_stop_flag = NULL;
-    p_validation_strerror = NULL;
     p_validation_is_running = NULL;
-    p_validation_check_status = NULL;
 }

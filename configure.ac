@@ -785,108 +785,32 @@ if [test $HAVE_REG_MR_IOVA = yes]; then
 	AC_DEFINE([HAVE_REG_MR_IOVA], [1], [Have ibv_reg_mr_iova API support])
 fi
 
-# Check for SIMD support (for host data validation)
-AC_MSG_CHECKING([for AVX2 compiler support])
-save_CFLAGS="$CFLAGS"
-CFLAGS="$CFLAGS -mavx2"
+# Build an AVX2 function when the compiler supports per-function targets.
+# Otherwise runtime dispatch uses the baseline vector or scalar path.
+AC_MSG_CHECKING([for per-function SIMD target selection])
 AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
-#include <immintrin.h>
-int main() {
-    __m256i v = _mm256_setzero_si256();
-    __m256i r = _mm256_cmpeq_epi8(v, v);
-    (void)r;
-    return 0;
-}]])],
-[HAVE_AVX2_COMPILER=yes],
-[HAVE_AVX2_COMPILER=no])
-CFLAGS="$save_CFLAGS"
-AC_MSG_RESULT([$HAVE_AVX2_COMPILER])
-if test "$HAVE_AVX2_COMPILER" = "yes"; then
-	AC_MSG_CHECKING([for AVX2 runtime CPU support])
-	AC_RUN_IFELSE([AC_LANG_SOURCE([[
-int main() {
-#if defined(__x86_64__) || defined(__i386__)
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2") ? 0 : 1;
-#else
-    return 1;
+#if !defined(__x86_64__) && !defined(__i386__)
+#error not x86
 #endif
-#else
-    return 1;
-#endif
-}]])],
-	[HAVE_AVX2=yes],
-	[HAVE_AVX2=no],
-	[HAVE_AVX2=no])
-	AC_MSG_RESULT([$HAVE_AVX2])
-else
-	HAVE_AVX2=no
-fi
-if test "$HAVE_AVX2" = "yes"; then
-	AC_DEFINE([HAVE_AVX2], [1], [Have AVX2 SIMD support])
-	SIMD_CFLAGS="-mavx2"
-fi
-
-if test "$HAVE_AVX2" = "no"; then
-    AC_MSG_CHECKING([for SSE4.2 compiler support])
-    save_CFLAGS="$CFLAGS"
-    CFLAGS="$CFLAGS -msse4.2"
-    AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
-#include <nmmintrin.h>
-int main() {
-    __m128i v = _mm_setzero_si128();
-    __m128i r = _mm_cmpeq_epi8(v, v);
-    (void)r;
-    return 0;
-}]])],
-    [HAVE_SSE42_COMPILER=yes],
-    [HAVE_SSE42_COMPILER=no])
-    CFLAGS="$save_CFLAGS"
-    AC_MSG_RESULT([$HAVE_SSE42_COMPILER])
-    if test "$HAVE_SSE42_COMPILER" = "yes"; then
-        AC_MSG_CHECKING([for SSE4.2 runtime CPU support])
-        AC_RUN_IFELSE([AC_LANG_SOURCE([[
-int main() {
-#if defined(__x86_64__) || defined(__i386__)
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("sse4.2") ? 0 : 1;
-#else
-    return 1;
-#endif
-#else
-    return 1;
-#endif
-}]])],
-        [HAVE_SSE42=yes],
-        [HAVE_SSE42=no],
-        [HAVE_SSE42=no])
-        AC_MSG_RESULT([$HAVE_SSE42])
-    else
-        HAVE_SSE42=no
-    fi
-    if test "$HAVE_SSE42" = "yes"; then
-        AC_DEFINE([HAVE_SSE42], [1], [Have SSE4.2 SIMD support])
-        SIMD_CFLAGS="-msse4.2"
-    fi
-fi
-
-# Check for ARM NEON support
-AC_MSG_CHECKING([for ARM NEON support])
-AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
-#include <arm_neon.h>
-int main() {
-    uint8x16_t v = vdupq_n_u8(0);
-    uint8x16_t r = vceqq_u8(v, v);
-    (void)r;
-    return 0;
-}]])],
-[HAVE_NEON=yes
- AC_DEFINE([HAVE_NEON], [1], [Have ARM NEON SIMD support])
+#pragma GCC push_options
+#pragma GCC target("avx2")
+typedef unsigned v8 __attribute__((vector_size(32)));
+static int f(const void *a, const void *b) {
+    v8 x, y;
+    __builtin_memcpy(&x, a, sizeof(x));
+    __builtin_memcpy(&y, b, sizeof(y));
+    x ^= y;
+    return ((unsigned *)&x)[0] != 0;
+}
+#pragma GCC pop_options
+int main(void) { unsigned a[8] = {0}, b[8] = {0}; return f(a, b); }
+]])],
+[HAVE_SIMD_TARGET_ATTR=yes
+ AC_DEFINE([HAVE_SIMD_TARGET_ATTR], [1],
+	   [Compiler supports #pragma GCC target for wider SIMD kernels])
  AC_MSG_RESULT([yes])],
-[HAVE_NEON=no
+[HAVE_SIMD_TARGET_ATTR=no
  AC_MSG_RESULT([no])])
-
-AC_SUBST([SIMD_CFLAGS])
 
 CFLAGS="-g -Wall -D_GNU_SOURCE -O3 $CFLAGS"
 LDFLAGS="$LDFLAGS"

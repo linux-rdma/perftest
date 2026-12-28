@@ -16,35 +16,8 @@
                 (type *)( (char *)__mptr - offsetof(type,member) );})
 
 
-/*
- * Data validation result - memory type agnostic.
- * Used to report validation status, error details, and diagnostic counters.
- * Both host and CUDA backends populate what they can; unused fields are 0.
- */
-struct data_validation_result {
-	int passed;                /* 1 = passed, 0 = failed */
-	uint64_t bytes_validated;
-	uint64_t chunks_validated;
-
-	/* Error info (only valid if passed == 0) */
-	uint64_t errors_found;     /* Total REAL mismatch count */
-	uint32_t error_qp_id;
-	uint32_t error_chunk_id;
-	uint64_t error_byte_offset;
-	uint8_t  error_expected;
-	uint8_t  error_actual;
-
-	/* Diagnostic counters (populated by both backends where applicable) */
-	uint64_t markers_scanned;      /* Total marker polls */
-	uint64_t markers_hit;          /* Markers that had new data */
-	uint64_t skipped_steps;        /* Marker jumps > 1 (missed cycles) */
-	uint64_t queue_full_drops;     /* Validation work queue push failures */
-	uint64_t stale_work_skips;     /* Queued validation work superseded by newer marker */
-	uint64_t race_overwrites;      /* Epoch guard: DMA overwrite suppressions */
-	uint64_t dma_stale_retries;    /* Tail retry: stale DMA resolutions */
-};
-
-/* Forward declaration for validation config */
+/* Forward declarations for data validation (defined in validation_common.h) */
+struct data_validation_result;
 struct validation_config;
 
 /* Base context for memory management to be extended by concrete implementations */

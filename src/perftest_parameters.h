@@ -53,6 +53,10 @@
 #ifndef PERFTEST_PARAMETERS_H
 #define PERFTEST_PARAMETERS_H
 
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+
 #include <infiniband/verbs.h>
 #include <unistd.h>
 #include <inttypes.h>
@@ -64,10 +68,7 @@
 #include "get_clock.h"
 #include "perftest_counters.h"
 #include "memory.h"
-
-#ifdef HAVE_CONFIG_H
-#include <config.h>
-#endif
+#include "validation_common.h"
 
 
 /* Connection types available. */
@@ -525,12 +526,6 @@ enum validation_fill {
 	VALIDATION_FILL_PATTERN
 };
 
-/* Data validation mode */
-enum validation_mode {
-	VALIDATION_MODE_WRITE,  /* Receiver validates incoming WRITEs */
-	VALIDATION_MODE_READ    /* Initiator validates data it READ */
-};
-
 struct perftest_parameters {
 
 	int				port;
@@ -600,6 +595,7 @@ struct perftest_parameters {
 	int				eq_num;
 	int				use_eq_num;
 	int 				inline_size;
+	int				inline_size_requested;
 	int				out_reads;
 	int				rx_depth;
 	int				duplex;
@@ -761,8 +757,8 @@ struct perftest_parameters {
 	int				sig_offload;
 	enum validation_type		data_validation;
 	int				data_validation_debug;
-	int				validation_chunks_per_qp; /* Dynamic buffer depth */
-	uint32_t			validation_chunk_size;    /* Operations per validation chunk (may differ from tx_depth) */
+	struct validation_geometry	dv_geom;  /* the one source of layout truth */
+	uint32_t			dv_ring_chunks_required;
 	enum validation_mode		validation_mode;
 	cpu_set_t			cpu_affinity;     /* CPU mask for affinity */
 	int				numa_node;

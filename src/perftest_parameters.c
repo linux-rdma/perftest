@@ -579,6 +579,12 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf("                         ");
 		printf(" In DURATION mode, bytes_validated = duration/(duration-2*margin) * iters * size\n");
 		printf("                         ");
+		printf(" Both ends must advertise the same async validation protocol version;\n");
+		printf("                         ");
+		printf(" perftest package versions may differ when that protocol matches;\n");
+		printf("                         ");
+		printf(" a peer with a different protocol is refused before allocation\n");
+		printf("                         ");
 		printf(" sync: validate inline on the receive path, works on any transport and device\n");
 		printf("                         ");
 		printf("       but throttles the sender. Send BW or write BW with immediate only\n");
@@ -1073,6 +1079,7 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->gid_index2		= DEF_GID_INDEX;
 	user_param->use_gid_user	= 0;
 	user_param->inline_size		= DEF_INLINE;
+	user_param->inline_size_requested = 0;
 	user_param->use_mcg		= OFF;
 	user_param->use_rdma_cm		= OFF;
 	user_param->work_rdma_cm	= OFF;
@@ -1227,6 +1234,8 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->dynamic_cqe_poll = ON;
 	user_param->data_validation = VALIDATION_NONE;
 	user_param->data_validation_debug = OFF;
+	memset(&user_param->dv_geom, 0, sizeof(user_param->dv_geom));
+	user_param->dv_ring_chunks_required = 0;
 	user_param->numa_node		= -1;
 	user_param->disable_numa	= 0;
 	CPU_ZERO(&user_param->cpu_affinity);
@@ -1465,35 +1474,6 @@ void flow_rules_force_dependecies(struct perftest_parameters *user_param)
 /******************************************************************************
  *
  ******************************************************************************/
-static int host_validation_runtime_supported(void)
-{
-#if defined(HAVE_AVX512) || defined(HAVE_AVX2) || defined(HAVE_SSE42)
-#if defined(__x86_64__) || defined(__i386__)
-#if defined(__GNUC__) || defined(__clang__)
-#if defined(HAVE_AVX512)
-	return __builtin_cpu_supports("avx512f") &&
-	       __builtin_cpu_supports("avx512bw");
-#elif defined(HAVE_AVX2)
-	return __builtin_cpu_supports("avx2");
-#elif defined(HAVE_SSE42)
-	return __builtin_cpu_supports("sse4.2");
-#endif
-#else
-	return 1;
-#endif
-#else
-	return 0;
-#endif
-#elif defined(HAVE_NEON)
-	return 1;
-#else
-	return 0;
-#endif
-}
-
-/******************************************************************************
- *
- ******************************************************************************/
 static void force_dependecies(struct perftest_parameters *user_param)
 {
 	int rx_depth_rounded_up = 0;
@@ -1585,8 +1565,15 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		exit (1);
 	}
 
+	if (user_param->data_validation_debug &&
+	    !validation_is_async(user_param->data_validation)) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --data_validation_debug requires --data_validation=async\n");
+		exit(1);
+	}
+
 	if (validation_is_async(user_param->data_validation)) {
-		/* Require CUDA, ROCm or HOST memory */
+		/* Host, CUDA and ROCm implement the WINDOW protocol. */
 		if (user_param->memory_type != MEMORY_CUDA &&
 		    user_param->memory_type != MEMORY_ROCM &&
 		    user_param->memory_type != MEMORY_HOST) {
@@ -1595,11 +1582,23 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
-		if (user_param->memory_type == MEMORY_HOST &&
-		    // cppcheck-suppress knownConditionTrueFalse
-		    !host_validation_runtime_supported()) {
+		if (user_param->dualport == ON) {
 			printf(RESULT_LINE);
-			fprintf(stderr, " --data_validation requires host CPU SIMD support (AVX2/SSE4.2/NEON)\n");
+			fprintf(stderr, " --data_validation does not support dual-port mode\n");
+			exit(1);
+		}
+
+		if (user_param->inline_size_requested) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with -I/--inline_size\n");
+			exit(1);
+		}
+
+		if (user_param->memory_type == MEMORY_CUDA &&
+		    user_param->cuda_mem_type == CUDA_MEM_MALLOC) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation does not support CUDA_MEM_MALLOC"
+				" (--cuda_mem_type=4)\n");
 			exit(1);
 		}
 
@@ -1690,32 +1689,30 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
-		user_param->validation_chunk_size =
-			derive_validation_chunk_size(
-				(uint64_t)user_param->size,
-				user_param->tx_depth);
-
-		{
-			uint64_t chunk_bytes = (uint64_t)user_param->size
-					       * user_param->validation_chunk_size;
-			user_param->validation_chunks_per_qp =
-				derive_validation_chunks_per_qp(
-					chunk_bytes,
-					user_param->num_of_qps,
-					user_param->verb == READ);
+		if (validation_derive_geometry(&user_param->dv_geom,
+					       (uint64_t)user_param->size,
+					       (uint32_t)user_param->tx_depth,
+					       (uint32_t)user_param->num_of_qps,
+					       user_param->verb == READ) != 0) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation cannot build a validation geometry"
+				" for -s %lu -t %d -q %d\n",
+				(unsigned long)user_param->size,
+				user_param->tx_depth, user_param->num_of_qps);
+			exit(1);
 		}
 
-		if (user_param->data_validation_debug) {
-			uint64_t eff_chunk_bytes = (uint64_t)user_param->size * user_param->validation_chunk_size;
-			printf(VALIDATION_LOG_PREFIX " validation_chunk_size=%u (tx_depth=%d), "
-			       "chunk_bytes=%lu, chunks_per_qp=%d, "
-			       "ring_size=%lu bytes\n",
-			       user_param->validation_chunk_size,
-			       user_param->tx_depth,
-			       (unsigned long)eff_chunk_bytes,
-			       user_param->validation_chunks_per_qp,
-			       (unsigned long)(eff_chunk_bytes * user_param->validation_chunks_per_qp));
+		/* Only a full chunk is marked, so a shorter run verifies nothing */
+		if (user_param->test_type == ITERATIONS &&
+		    user_param->iters < user_param->dv_geom.ops_per_chunk) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation requires iterations >= %u"
+				" for these -s / -t (use -n)\n",
+				user_param->dv_geom.ops_per_chunk);
+			exit(1);
 		}
+		user_param->dv_ring_chunks_required =
+			user_param->dv_geom.chunks_per_qp;
 	}
 
 	/* XRC Part */
@@ -3689,6 +3686,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				  }
 				  break;
 			case 'I': CHECK_VALUE_IN_RANGE(user_param->inline_size,int,0,MAX_INLINE,"Max inline",not_int_ptr);
+				  user_param->inline_size_requested = 1;
 				  if (user_param->verb == READ || user_param->verb ==ATOMIC) {
 					  fprintf(stderr," Inline feature not available on READ/Atomic verbs\n");
 					  free(duplicates_checker);

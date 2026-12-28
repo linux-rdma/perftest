@@ -1147,7 +1147,7 @@ static int get_cpu_numa_node(int cpu) {
 /******************************************************************************
  *
  ******************************************************************************/
-static int get_device_numa_node(const char *dev_path)
+int get_device_numa_node(const char *dev_path)
 {
 	char path[256];
 	FILE *f;
@@ -1374,14 +1374,16 @@ int alloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_para
 		memset(ctx->current_remote_recv_offset, 0, sizeof(int) * user_param->num_of_qps);
 		if (validation_is_async(user_param->data_validation)) {
 			if (user_param->verb == READ) {
-				/* READ: sge_list has one entry per recv_slot (validation_chunk_size * chunks_per_qp * num_qps) */
+				/* READ: one mutable payload SGE per QP; atomics retain
+				 * one return SGE per chunk. */
 				ALLOC(ctx->sge_list, struct ibv_sge,
-				      user_param->validation_chunk_size * user_param->validation_chunks_per_qp * user_param->num_of_qps);
-				/* READ: atomic_sge_list has chunks_per_qp entries per QP (one per chunk) */
-				ALLOC(ctx->atomic_sge_list, struct ibv_sge, user_param->num_of_qps * user_param->validation_chunks_per_qp);
+				      user_param->num_of_qps);
+				ALLOC(ctx->atomic_sge_list, struct ibv_sge,
+				      user_param->num_of_qps * user_param->dv_geom.chunks_per_qp);
 			} else {
-				/* WRITE: sge_list has 3 entries (one per pattern buffer) */
-				ALLOC(ctx->sge_list, struct ibv_sge, 3);
+				/* WRITE: one SGE per QP, re-pointed at the QP's
+				 * current source window before every post. */
+				ALLOC(ctx->sge_list, struct ibv_sge, user_param->num_of_qps);
 				/* WRITE: atomic_sge_list has 1 entry per QP (trash area) */
 				ALLOC(ctx->atomic_sge_list, struct ibv_sge, user_param->num_of_qps);
 			}
@@ -1456,10 +1458,7 @@ int alloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_para
 
 		struct validation_buffer_layout layout;
 		if (compute_validation_layout(
-			ctx->payload_size,
-			user_param->validation_chunk_size,
-			user_param->num_of_qps,
-			user_param->validation_chunks_per_qp,
+			&user_param->dv_geom,
 			(user_param->verb == READ),
 			&layout) != 0) {
 			fprintf(stderr, "Data validation: buffer layout "
@@ -1471,6 +1470,7 @@ int alloc_ctx(struct pingpong_context *ctx,struct perftest_parameters *user_para
 		ctx->recv_slots_offset = layout.recv_slots_offset;
 		ctx->atomic_returns_offset = layout.atomic_returns_offset;
 		ctx->buff_size = layout.total_size;
+		user_param->buff_size = ctx->buff_size;
 	}
 	ctx->memory = user_param->memory_create(user_param);
 
@@ -2208,55 +2208,97 @@ static void generate_buffer_data(struct pingpong_context *ctx,
 	}
 }
 
+/* Bounds the host memory staging a data validation buffer for a device. */
+#define DV_INIT_STAGE_BYTES (16ULL << 20)
+
+/*
+ * Write the non-zero bytes of [off, off + len) of a data validation buffer
+ * into dst, which holds byte off and is zeroed: the source sequence, READ's
+ * tail markers, at 1 so that the first FETCH_AND_ADD returns non-zero, and
+ * the seeded receive ring.  off and len are multiples of 8.
+ */
+static void dv_fill_image(struct pingpong_context *ctx,
+			  struct perftest_parameters *user_param,
+			  char *dst, uint64_t off, uint64_t len)
+{
+	const struct validation_geometry *geom = &user_param->dv_geom;
+	uint64_t end = off + len;
+	uint64_t source_end = MIN(end, (uint64_t)geom->source_words * 4);
+	uint64_t markers_end = MIN(end, ctx->tail_markers_offset +
+		(uint64_t)geom->num_qps * geom->chunks_per_qp * 8);
+	uint64_t ring_end = MIN(end, ctx->recv_slots_offset +
+		(uint64_t)geom->num_qps * geom->qp_ring_bytes);
+	uint64_t i;
+
+	if (off < source_end)
+		validation_window_fill_source(geom, dst, (uint32_t)(off / 4),
+					      (uint32_t)((source_end - off) / 4));
+
+	if (user_param->verb == READ)
+		for (i = MAX(off, ctx->tail_markers_offset); i < markers_end; i += 8)
+			*(uint64_t *)(dst + i - off) = 1;
+
+	i = MAX(off, ctx->recv_slots_offset);
+	if (i < ring_end)
+		validation_seed_recv_slots(geom, dst + i - off,
+					   i - ctx->recv_slots_offset,
+					   ring_end - i);
+}
+
 static int initialize_buffer_content(struct pingpong_context *ctx,
 				     struct perftest_parameters *user_param,
 				     int qp_index, bool can_init_mem)
 {
-	/* Data validation: fill patterns on host, then copy to device */
+	/* Data validation: host memory, which comes zeroed, is filled in
+	 * place; anything else through a bounded zeroed staging buffer. */
 	if (validation_is_async(user_param->data_validation)) {
-		uint64_t payload_size = ctx->size;
-		uint64_t i;
+		const struct validation_geometry *geom = &user_param->dv_geom;
+		uint64_t off, len;
+		char *stage;
 
-		char *host_buf = (char *)malloc(ctx->buff_size);
-		if (!host_buf) {
-			fprintf(stderr, "Failed to allocate host buffer for data validation init\n");
-			return -1;
-		}
-
-		memset(host_buf, 0, ctx->buff_size);
-
-		for (i = 0; i < VALIDATION_PATTERNS_COUNT; i++) {
-			uint8_t value = validation_cycle_to_pattern(i);
-			memset(host_buf + i * payload_size, value, payload_size);
-		}
-
-		/* READ: seed tail_markers to 1 so first FETCH_AND_ADD returns non-zero */
-		if (user_param->verb == READ) {
-			uint64_t *markers = (uint64_t*)(host_buf + ctx->tail_markers_offset);
-			for (i = 0; i < user_param->num_of_qps * user_param->validation_chunks_per_qp; i++)
-				markers[i] = 1;
+		if (can_init_mem) {
+			dv_fill_image(ctx, user_param, ctx->buf[qp_index], 0,
+				      ctx->buff_size);
+		} else {
+			if (!ctx->memory || !ctx->memory->copy_host_to_buffer) {
+				fprintf(stderr, "Data validation: memory backend cannot copy host staging buffer\n");
+				return -1;
+			}
+			stage = malloc(MIN(ctx->buff_size, DV_INIT_STAGE_BYTES));
+			if (!stage) {
+				fprintf(stderr, "Failed to allocate host buffer for data validation init\n");
+				return -1;
+			}
+			for (off = 0; off < ctx->buff_size; off += len) {
+				len = MIN(ctx->buff_size - off, DV_INIT_STAGE_BYTES);
+				memset(stage, 0, len);
+				dv_fill_image(ctx, user_param, stage, off, len);
+				if (!ctx->memory->copy_host_to_buffer(
+					    (char *)ctx->buf[qp_index] + off,
+					    stage, len)) {
+					fprintf(stderr, "Data validation: failed to"
+						" initialize backend memory\n");
+					free(stage);
+					return -1;
+				}
+			}
+			free(stage);
 		}
 
 		if (user_param->data_validation_debug) {
-			printf("Data validation: Initialized patterns (0x01, 0x02, 0x03), payload_size=%lu\n",
-			       (unsigned long)payload_size);
+			printf("Data validation: source sequence %lu bytes "
+			       "(%u words, mul 0x%08x)\n",
+			       (unsigned long)geom->source_bytes,
+			       geom->source_words, geom->mul);
 			printf("Data validation: tail_markers at offset %lu, "
 			       "recv_slots at offset %lu, total buffer %lu "
 			       "(64-byte aligned)\n",
 			       (unsigned long)ctx->tail_markers_offset,
 			       (unsigned long)ctx->recv_slots_offset,
 			       (unsigned long)ctx->buff_size);
-		}
-
-		if (ctx->memory && ctx->memory->copy_host_to_buffer) {
-			ctx->memory->copy_host_to_buffer(ctx->buf[qp_index], host_buf, ctx->buff_size);
-			if (user_param->data_validation_debug)
+			if (!can_init_mem)
 				printf("Data validation: Copied %lu bytes to device memory\n", ctx->buff_size);
-		} else {
-			memcpy(ctx->buf[qp_index], host_buf, ctx->buff_size);
 		}
-
-		free(host_buf);
 		return 0;
 	}
 
@@ -4465,10 +4507,14 @@ void ctx_set_send_wqes_data_val_write(struct pingpong_context *ctx,
 {
 	int i;
 	int num_of_qps = user_param->num_of_qps;
+	const struct validation_geometry *geom = &user_param->dv_geom;
 
-	for (i = 0; i < 3; i++) {
-		ctx->sge_list[i].addr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + i*ctx->payload_size;
-		ctx->sge_list[i].length = ctx->payload_size;
+	/* One SGE per QP: run_iter_bw_dv() slides its address along the
+	 * source sequence, the length never changes. */
+	for (i = 0; i < num_of_qps; i++) {
+		ctx->sge_list[i].addr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) +
+			validation_source_offset(geom, 0, (uint32_t)i, 0);
+		ctx->sge_list[i].length = geom->msg_bytes;
 		ctx->sge_list[i].lkey = ctx->mr[0]->lkey;
 	}
 
@@ -4490,7 +4536,7 @@ void ctx_set_send_wqes_data_val_write(struct pingpong_context *ctx,
 		ctx->my_addr[i] = buf_to_mr_addr(ctx, i, ctx->buf[i]);
 		ctx->rem_addr[i] = rem_dest[i].vaddr;
 
-		ctx->wr[i].sg_list = &ctx->sge_list[0];
+		ctx->wr[i].sg_list = &ctx->sge_list[i];
 		ctx->wr[i].num_sge = MAX_SEND_SGE;
 		ctx->wr[i].wr_id   = build_wr_id(i, i);
 		ctx->wr[i].send_flags = IBV_SEND_SIGNALED;
@@ -4515,26 +4561,23 @@ void ctx_set_send_wqes_data_val_read(struct pingpong_context *ctx,
 	struct perftest_parameters *user_param,
 	struct pingpong_dest *rem_dest)
 {
-	int i, qp, slot;
+	int i, qp;
 	int num_of_qps = user_param->num_of_qps;
-	uint32_t slots_per_qp = user_param->validation_chunk_size * user_param->validation_chunks_per_qp;
-	uint64_t per_qp_recv_size = slots_per_qp * ctx->payload_size;
+	const struct validation_geometry *geom = &user_param->dv_geom;
 	uint64_t recv_slots_base = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->recv_slots_offset;
 	uint64_t atomic_returns_base = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->atomic_returns_offset;
 
 	for (qp = 0; qp < num_of_qps; qp++) {
-		uint64_t qp_recv_base = recv_slots_base + qp * per_qp_recv_size;
-		for (slot = 0; slot < (int)slots_per_qp; slot++) {
-			int idx = qp * slots_per_qp + slot;
-			ctx->sge_list[idx].addr = qp_recv_base + slot * ctx->payload_size;
-			ctx->sge_list[idx].length = ctx->payload_size;
-			ctx->sge_list[idx].lkey = ctx->mr[0]->lkey;
-		}
+		uint64_t qp_recv_base = recv_slots_base + qp * geom->qp_ring_bytes;
+
+		ctx->sge_list[qp].addr = qp_recv_base;
+		ctx->sge_list[qp].length = geom->msg_bytes;
+		ctx->sge_list[qp].lkey = ctx->mr[0]->lkey;
 	}
 
 	for (qp = 0; qp < num_of_qps; qp++) {
-		for (i = 0; i < user_param->validation_chunks_per_qp; i++) {
-			int idx = qp * user_param->validation_chunks_per_qp + i;
+		for (i = 0; i < (int)user_param->dv_geom.chunks_per_qp; i++) {
+			int idx = qp * (int)user_param->dv_geom.chunks_per_qp + i;
 			ctx->atomic_sge_list[idx].addr = atomic_returns_base + idx * sizeof(uint64_t);
 			ctx->atomic_sge_list[idx].length = 8;
 			ctx->atomic_sge_list[idx].lkey = ctx->mr[0]->lkey;
@@ -4551,7 +4594,7 @@ void ctx_set_send_wqes_data_val_read(struct pingpong_context *ctx,
 		ctx->rem_addr[i] = rem_dest[i].vaddr;
 
 		ctx->wr[i].opcode = IBV_WR_RDMA_READ;
-		ctx->wr[i].sg_list = &ctx->sge_list[i * slots_per_qp];
+		ctx->wr[i].sg_list = &ctx->sge_list[i];
 		ctx->wr[i].num_sge = 1;
 		ctx->wr[i].wr_id = build_wr_id(i, i);
 		ctx->wr[i].send_flags = IBV_SEND_SIGNALED;
@@ -4560,10 +4603,12 @@ void ctx_set_send_wqes_data_val_read(struct pingpong_context *ctx,
 		ctx->wr[i].wr.rdma.rkey = rem_dest[i].rkey;
 
 		ctx->wr[i + num_of_qps].opcode = IBV_WR_ATOMIC_FETCH_AND_ADD;
-		ctx->wr[i + num_of_qps].sg_list = &ctx->atomic_sge_list[i * user_param->validation_chunks_per_qp];
+		ctx->wr[i + num_of_qps].sg_list = &ctx->atomic_sge_list[i * (int)user_param->dv_geom.chunks_per_qp];
 		ctx->wr[i + num_of_qps].num_sge = 1;
 		ctx->wr[i + num_of_qps].wr_id = build_wr_id(i + 1000, i);
-		ctx->wr[i + num_of_qps].send_flags = 0;
+		/* Fence the marker behind the preceding RDMA READ.  The flag
+		 * belongs on the dependent atomic, not on the READ itself. */
+		ctx->wr[i + num_of_qps].send_flags = IBV_SEND_FENCE;
 		ctx->wr[i + num_of_qps].next = NULL;
 		ctx->wr[i + num_of_qps].wr.atomic.remote_addr = remote_tail_markers_base;
 		ctx->wr[i + num_of_qps].wr.atomic.rkey = rem_dest[i].rkey;
@@ -5115,13 +5160,6 @@ cleaning:
 	return return_value;
 }
 
-struct dv_slot_lut_entry {
-	uint64_t addr_offset;
-	uint64_t atomic_target_offset;
-	uint32_t chunk_id;
-	uint8_t  chain_atomic;
-};
-
 int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *user_param)
 {
 	uint64_t		totscnt = 0;
@@ -5143,10 +5181,12 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 	int			cpu_mhz = 0;
 	int			return_value = 0;
 	int			qp_index;
-	uint32_t		validation_slots_per_qp =
-		user_param->validation_chunk_size * user_param->validation_chunks_per_qp;
+	const struct validation_geometry *geom = &user_param->dv_geom;
+	uint32_t		validation_slots_per_qp = geom->slots_per_qp;
+	const uint64_t		slot_advance = validation_slot_advance(geom);
+	const uint64_t		lap_advance = validation_lap_advance(geom);
+	uint64_t		src_base = buf_to_mr_addr(ctx, 0, ctx->buf[0]);
 	uint64_t		atomic_base_addr;
-	struct dv_slot_lut_entry *dv_lut = NULL;
 
 	struct dyn_poll_ctx *dyn_ctx = init_dyn_poll_ctx(user_param);
 	if (!dyn_ctx) {
@@ -5160,20 +5200,6 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 	#endif
 
 	ALLOCATE(wc, struct ibv_wc, dyn_ctx->config.max);
-
-	/* Build per-slot lookup table: replaces multiply/divide/modulo in hot loop */
-	dv_lut = malloc(validation_slots_per_qp * sizeof(*dv_lut));
-	if (!dv_lut) {
-		fprintf(stderr, "Failed to allocate DV slot lookup table\n");
-		return_value = FAILURE;
-		goto cleaning;
-	}
-	for (uint32_t s = 0; s < validation_slots_per_qp; s++) {
-		dv_lut[s].addr_offset = (uint64_t)s * ctx->payload_size;
-		dv_lut[s].chunk_id = s / user_param->validation_chunk_size;
-		dv_lut[s].atomic_target_offset = (uint64_t)dv_lut[s].chunk_id * sizeof(uint64_t);
-		dv_lut[s].chain_atomic = ((s + 1) % user_param->validation_chunk_size == 0) ? 1 : 0;
-	}
 
 	if (user_param->test_type == DURATION) {
 		duration_param = user_param;
@@ -5243,10 +5269,19 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 			}
 
 			int recv_off = ctx->current_remote_recv_offset[index];
-			int send_off = ctx->current_send_buffer_offset[index];
-			uint64_t send_addr_offset = (uint64_t)send_off * ctx->payload_size;
-			uint32_t qp_tail_base = index * user_param->validation_chunks_per_qp;
-			int qp_sge_base = index * validation_slots_per_qp;
+			int lap = ctx->current_send_buffer_offset[index];
+			/* Where this QP reads from next.  Recomputed once per
+			 * sweep over the QPs, then just incremented. */
+			uint64_t src_off = validation_source_offset(geom, lap,
+							index, recv_off);
+			uint64_t slot_off = (uint64_t)recv_off * geom->slot_stride;
+			uint32_t chunk_id = recv_off / geom->ops_per_chunk;
+			uint32_t chunk_op = recv_off % geom->ops_per_chunk;
+			uint32_t qp_tail_base = index * geom->chunks_per_qp;
+			uint64_t local_qp_recv_base =
+				src_base +
+				ctx->recv_slots_offset +
+				(uint64_t)index * geom->qp_ring_bytes;
 
 			while ((ctx->scnt[index] < user_param->iters || user_param->test_type == DURATION) &&
 					(ctx->scnt[index] + user_param->post_list) <= (user_param->tx_depth + ctx->ccnt[index]) &&
@@ -5269,19 +5304,19 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 				if (user_param->test_type == DURATION && user_param->state == END_STATE)
 					break;
 
-				struct dv_slot_lut_entry *slot = &dv_lut[recv_off];
-
 				if (user_param->verb == WRITE) {
-					ctx->wr[index].wr.rdma.remote_addr = ctx->rem_addr[index] + slot->addr_offset;
-					ctx->wr[index].sg_list = &ctx->sge_list[send_off];
+					ctx->wr[index].wr.rdma.remote_addr = ctx->rem_addr[index] + slot_off;
+					ctx->sge_list[index].addr = src_base + src_off;
 				} else {
-					ctx->wr[index].sg_list = &ctx->sge_list[qp_sge_base + recv_off];
-					ctx->wr[index].wr.rdma.remote_addr = ctx->rem_addr[index] + send_addr_offset;
+					ctx->sge_list[index].addr =
+						local_qp_recv_base +
+						slot_off;
+					ctx->wr[index].wr.rdma.remote_addr = ctx->rem_addr[index] + src_off;
 				}
 
-				if (slot->chain_atomic) {
+				if (chunk_op == geom->ops_per_chunk - 1) {
 					struct ibv_send_wr *atomic_wr = &ctx->wr[index + num_of_qps];
-					uint64_t tail_idx = qp_tail_base + slot->chunk_id;
+					uint64_t tail_idx = qp_tail_base + chunk_id;
 					atomic_wr->wr.atomic.remote_addr =
 						atomic_base_addr + tail_idx * sizeof(uint64_t);
 					if (user_param->verb == READ)
@@ -5289,6 +5324,13 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 					else
 						atomic_wr->sg_list = &ctx->atomic_sge_list[index];
 					ctx->wr[index].next = atomic_wr;
+					/* The last completion has to cover the last
+					 * marker, so it moves onto the atomic. */
+					if (user_param->test_type == ITERATIONS &&
+					    ctx->scnt[index] == user_param->iters - 1) {
+						ctx->wr[index].send_flags &= ~IBV_SEND_SIGNALED;
+						atomic_wr->send_flags |= IBV_SEND_SIGNALED;
+					}
 				} else {
 					ctx->wr[index].next = NULL;
 				}
@@ -5304,11 +5346,27 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 				ctx->scnt[index] += user_param->post_list;
 				totscnt += user_param->post_list;
 
+				/* Walk the source one window per message, then
+				 * jump to the next lap of this QP when the ring
+				 * wraps.  The three advances come from the
+				 * geometry, so this lands on exactly the windows
+				 * the validator will compute. */
+				src_off += slot_advance;
+				slot_off += geom->slot_stride;
+				if (++chunk_op == geom->ops_per_chunk) {
+					chunk_op = 0;
+					chunk_id++;
+				}
 				if (++recv_off == (int)validation_slots_per_qp) {
 					recv_off = 0;
-					if (++send_off == 3)
-						send_off = 0;
-					send_addr_offset = (uint64_t)send_off * ctx->payload_size;
+					slot_off = 0;
+					chunk_id = 0;
+					if ((uint32_t)++lap == geom->laps) {
+						lap = 0;
+						src_off = validation_qp_base_offset(geom, index);
+					} else {
+						src_off += lap_advance;
+					}
 				}
 
 				if (user_param->post_list == 1 &&
@@ -5325,7 +5383,7 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 			}
 
 			ctx->current_remote_recv_offset[index] = recv_off;
-			ctx->current_send_buffer_offset[index] = send_off;
+			ctx->current_send_buffer_offset[index] = lap;
 		}
 
 		if (totccnt < tot_iters || (user_param->test_type == DURATION && totccnt < totscnt)) {
@@ -5385,7 +5443,6 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 		user_param->tcompleted[0] = get_cycles();
 
 cleaning:
-	free(dv_lut);
 	free(dyn_ctx);
 	free(wc);
 	return return_value;
@@ -8208,7 +8265,6 @@ int data_validation_init(struct pingpong_context *ctx,
 			 struct perftest_parameters *user_param)
 {
 	uint64_t markers_offset;
-	uint32_t chunks_per_qp = user_param->validation_chunks_per_qp;
 
 	if (!ctx->memory) {
 		fprintf(stderr, "Data validation requested but no memory context available\n");
@@ -8228,16 +8284,13 @@ int data_validation_init(struct pingpong_context *ctx,
 	{
 		struct validation_config vcfg = {
 			.buffer_base = ctx->buf[0],
-			.buffer_size = ctx->buff_size,
+			.geom = user_param->dv_geom,
 			.markers_offset = markers_offset,
 			.recv_slots_offset = ctx->recv_slots_offset,
-			.payload_size = ctx->payload_size,
-			.ops_per_chunk = user_param->validation_chunk_size,
-			.num_qps = user_param->num_of_qps,
-			.chunks_per_qp = chunks_per_qp,
 			.validation_mode = user_param->validation_mode,
 			.debug_enabled = user_param->data_validation_debug,
-			.numa_node = host_validation_get_numa_node(user_param->ib_devname),
+			.numa_node = get_device_numa_node(
+					ctx->context->device->ibdev_path),
 		};
 		if (ctx->memory->validation_init(ctx->memory, &vcfg) != 0) {
 			fprintf(stderr, "Failed to create validation context\n");
@@ -8260,6 +8313,7 @@ int data_validation_start(struct pingpong_context *ctx,
 		fprintf(stderr, "Failed to start validation kernel\n");
 		return FAILURE;
 	}
+
 	return SUCCESS;
 }
 
@@ -8279,39 +8333,43 @@ int data_validation_stop_and_report(struct pingpong_context *ctx,
 		return FAILURE;
 	}
 
-	/*
-	 * Order matters here, and each branch was reached in testing by a
-	 * different real condition.
-	 *
-	 * Errors first. A run whose chunks all mismatched has errors > 0 and
-	 * bytes_validated == 0, and testing "nothing validated" ahead of it
-	 * hides a genuine failure behind a message about missing data.
-	 *
-	 * Then nothing-validated. Backends set
-	 * passed = (errors == 0 && chunks_validated > 0), so a run that
-	 * observed no completed cycle also has passed == 0, and the !passed
-	 * branch would claim a failure with every error field still at its
-	 * initialised zero:
-	 *
-	 *   VALIDATION: FAILED - 0 error(s), first at QP 0, Chunk 0,
-	 *                        Offset 0 (expected 0x00, got 0x00)
-	 *
-	 * which contradicts itself and hides the real condition.
-	 * bytes_validated == 0 is that same condition counted differently: a
-	 * chunk that mismatches at its very first byte contributes no compared
-	 * bytes but still increments the chunk count.
-	 *
-	 * All three paths return FAILURE. Validating nothing is not a pass.
-	 */
+	/* A mismatched chunk can report zero validated bytes. Report the
+	 * mismatch before checking for a run that made no validation progress. */
 	if (result.errors_found > 0) {
+		const struct validation_error_info *e = &result.error;
+		char origin[128];
+
+		/*
+		 * Say where the data that is there came from, because that is
+		 * usually the bug: either the message it was copied out of,
+		 * or how many passes ago it was written.
+		 */
+		if (e->kind == VALIDATION_ERR_KIND_UNLANDED)
+			snprintf(origin, sizeof(origin),
+				 ", still holding data from %u pass(es) ago",
+				 e->age);
+		else if (e->has_src_msg)
+			snprintf(origin, sizeof(origin),
+				 ", holding the data of QP %u slot %u lap %u"
+				 " (source offset %lu)",
+				 e->src_qp, e->src_slot, e->src_lap,
+				 (unsigned long)e->src_offset);
+		else if (e->src_offset != VALIDATION_SRC_OFFSET_NONE)
+			snprintf(origin, sizeof(origin),
+				 ", from source offset %lu",
+				 (unsigned long)e->src_offset);
+		else
+			origin[0] = '\0';
+
 		fprintf(stderr, "VALIDATION: FAILED%s%s%s - %lu error(s), "
-			"first at QP %u, Chunk %u, Offset %lu "
-			"(expected 0x%02x, got 0x%02x)\n",
+			"first at QP %u, Chunk %u, Message %u, Offset %lu: %s "
+			"(expected 0x%08x, got 0x%08x%s)\n",
 			role ? " (" : "", role ? role : "", role ? ")" : "",
 			(unsigned long)result.errors_found,
-			result.error_qp_id, result.error_chunk_id,
-			result.error_byte_offset,
-			result.error_expected, result.error_actual);
+			e->qp, e->chunk, e->msg, (unsigned long)e->byte_offset,
+			validation_error_kind_str(
+				(enum validation_error_kind)e->kind),
+			e->expected, e->actual, origin);
 		return FAILURE;
 	}
 
@@ -8345,12 +8403,14 @@ int data_validation_stop_and_report(struct pingpong_context *ctx,
 	       (unsigned long)result.chunks_validated,
 	       (unsigned long)result.bytes_validated);
 
-	if (result.race_overwrites || result.dma_stale_retries ||
+	if (result.unverified_chunks || result.late_writes ||
 	    result.skipped_steps || result.queue_full_drops ||
 	    result.stale_work_skips) {
-		printf(" [races=%lu, retries=%lu, skips=%lu, queue_full=%lu, stale_work=%lu]",
-		       (unsigned long)result.race_overwrites,
-		       (unsigned long)result.dma_stale_retries,
+		printf(" [unverified=%lu, unverified_bytes=%lu, late=%lu,"
+		       " skips=%lu, queue_full=%lu, stale_work=%lu]",
+		       (unsigned long)result.unverified_chunks,
+		       (unsigned long)result.unverified_bytes,
+		       (unsigned long)result.late_writes,
 		       (unsigned long)result.skipped_steps,
 		       (unsigned long)result.queue_full_drops,
 		       (unsigned long)result.stale_work_skips);
@@ -8377,12 +8437,20 @@ int data_validation_stop_and_report(struct pingpong_context *ctx,
 		if (result.stale_work_skips)
 			printf("  Stale queued work: %lu (marker advanced before validation)\n",
 			       (unsigned long)result.stale_work_skips);
-		if (result.race_overwrites)
-			printf("  Race overwrites: %lu (epoch guard suppressions)\n",
-			       (unsigned long)result.race_overwrites);
-		if (result.dma_stale_retries)
-			printf("  DMA stale retries: %lu (tail flush resolved)\n",
-			       (unsigned long)result.dma_stale_retries);
+		if (result.unverified_chunks) {
+			uint64_t seen = result.bytes_validated +
+					result.unverified_bytes;
+
+			printf("  Unverified: %lu chunks, %lu bytes (%.4f%%)"
+			       " - the sender was rewriting them\n",
+			       (unsigned long)result.unverified_chunks,
+			       (unsigned long)result.unverified_bytes,
+			       seen ? 100.0 * result.unverified_bytes / seen
+				    : 0.0);
+		}
+		if (result.late_writes)
+			printf("  Late writes: %lu (data arrived after the marker)\n",
+			       (unsigned long)result.late_writes);
 	}
 
 	return SUCCESS;

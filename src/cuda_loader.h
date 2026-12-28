@@ -4,6 +4,8 @@
 #include "config.h"
 #include CUDA_PATH
 
+#include "cuda_validation.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -88,54 +90,28 @@ extern const char* (*p_cudaGetErrorString)(int);
 int load_cudart_library(void);
 void unload_cudart_library(void);
 
-/* Kernel Plugin function pointers (loaded from libperftest_kernels.so) */
-typedef int (*validation_init_fn)(
-    void *buffer_base,
-    uint64_t markers_offset,
-    uint64_t recv_slots_offset,
-    uint64_t payload_size,
-    uint32_t tx_depth,
-    uint32_t num_qps,
-    uint32_t chunks_per_qp,
-    int validation_mode,
-    int cuda_device_id,
-    int debug_enabled
+/* Kernel Plugin function pointers (loaded from libperftest_kernels.so).
+ *
+ * Every one of these takes the instance it operates on, and the structures
+ * they pass are fixed width, so the only thing the loader has to agree with
+ * the plugin about is the ABI record below. */
+typedef const struct perftest_kernel_abi *(*perftest_kernel_abi_fn)(void);
+
+typedef struct validation_instance *(*validation_create_fn)(
+    const struct validation_config *cfg,
+    int cuda_device_id
 );
 
-typedef int (*validation_start_fn)(
-    void *params,
-    int num_blocks,
-    int threads_per_block
-);
+typedef int (*validation_start_fn)(struct validation_instance *instance);
+typedef int (*validation_stop_fn)(struct validation_instance *instance);
+typedef void (*validation_destroy_fn)(struct validation_instance *instance);
 
-typedef int (*validation_stop_fn)(void);
+typedef int (*validation_get_stats_fn)(struct validation_instance *instance,
+                                       struct ValidationStats *out);
+typedef int (*validation_get_error_fn)(struct validation_instance *instance,
+                                       struct validation_error_info *out);
 
-typedef int (*validation_destroy_fn)(void);
-
-typedef int (*validation_get_stats_fn)(
-    uint64_t *chunks_validated,
-    uint64_t *bytes_validated,
-    uint64_t *errors_found,
-    uint64_t *markers_scanned,
-    uint64_t *markers_hit,
-    uint64_t *skipped_steps,
-    uint64_t *race_overwrites,
-    uint64_t *dma_stale_retries,
-    uint64_t *queue_full_drops,
-    uint64_t *stale_work_skips
-);
-
-typedef int (*validation_get_error_fn)(
-    uint32_t *qp_id,
-    uint32_t *chunk_id,
-    uint64_t *byte_offset,
-    uint8_t *expected,
-    uint8_t *actual
-);
-
-typedef const char* (*validation_strerror_fn)(int err);
-typedef int (*validation_is_running_fn)(void);
-typedef int (*validation_check_status_fn)(void);
+typedef int (*validation_is_running_fn)(struct validation_instance *instance);
 
 /* GPU touch function pointer types */
 typedef int (*touch_gpu_pages_fn)(
@@ -150,7 +126,8 @@ typedef int (*init_gpu_stop_flag_fn)(
 );
 
 /* Kernel plugin function pointers */
-extern validation_init_fn p_validation_init;
+extern perftest_kernel_abi_fn p_kernel_abi;
+extern validation_create_fn p_validation_create;
 extern validation_start_fn p_validation_start;
 extern validation_stop_fn p_validation_stop;
 extern validation_destroy_fn p_validation_destroy;
@@ -162,9 +139,7 @@ extern touch_gpu_pages_fn p_touch_gpu_pages;
 extern init_gpu_stop_flag_fn p_init_gpu_stop_flag;
 
 /* Additional plugin functions */
-extern validation_strerror_fn p_validation_strerror;
 extern validation_is_running_fn p_validation_is_running;
-extern validation_check_status_fn p_validation_check_status;
 
 /* Loader functions for kernel plugin */
 int load_kernel_plugin(void);

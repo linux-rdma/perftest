@@ -490,19 +490,32 @@ many different options and modes.
 Defaults to async when no type is given.
 .br
 async: Enable real-time data validation for RDMA transfers.
-Validates that received data matches expected byte patterns.
-Works with both host memory (SIMD-accelerated: AVX-512/AVX2/SSE4.2/NEON)
-and GPU memory (CUDA kernel plugin, auto-detected at build time).
+Every message is sent from a different offset into a long counting sequence,
+so a wrong word identifies the offset it actually came from: corruption,
+misplaced data and data that never arrived are reported separately. Bytes the
+sender overwrote while they were being checked are reported as unverified and
+left out of the validated byte count. Full words identify a unique source
+offset; masked 1-3 byte messages/tails are not globally source-unique.
+Skipped marker generations and a final incomplete chunk have no byte count.
+Works with both host memory (the widest scan path the running CPU
+supports is chosen at startup) and GPU memory (CUDA kernel plugin or ROCm
+HIP kernel, each auto-detected at build time).
 tx_depth (-t) must be the same on both server and client (minimum 32).
+Both sides must agree on the payload, so it is negotiated before anything is
+allocated, and a peer that cannot speak it is refused with an explanation
+rather than run against and reported on misleadingly. The window payload and
+adaptive-ring protocol carry a dedicated data_validation_version negotiation
+parameter. Perftest package versions may differ when both peers advertise the
+same validation protocol.
 .br
 sync: Validate inline on the receive path. Works over any transport and any
 device, and does not require ATOMIC support, at the cost of throttling the
 sender. Send BW or write BW with immediate only. See --data_validation_fill
 for how the payload is generated.
 .br
-Requirements:
+Requirements (async):
 .br
-  \- Host memory or --use_cuda
+  \- Host memory, --use_cuda or --use_rocm
 .br
   \- RC connection type only
 .br
@@ -510,9 +523,11 @@ Requirements:
 .br
   \- Bandwidth tests only (not latency)
 .br
-Incompatible with: -a, --post_list>1, --run_infinitely, --mr_per_qp,
+Incompatible with (async): -a, --post_list>1, --run_infinitely, --mr_per_qp,
 .br
-                   --gpu_touch, --use-null-mr, --payload_file_path
+                   --gpu_touch, --use-null-mr, --payload_file_path,
+.br
+                   --dualport, --inline_size, CUDA --cuda_mem_type=4
 .br
 Note: some bandwidth degradation is expected (mainly in READ mode).
 Using 2MB or 1GB huge pages will improve bandwidth in most cases.
@@ -533,9 +548,22 @@ instead of only the mismatching DWORDs. Written as hex and both buffers, so a
 failure under -a can reach tens of megabytes. Off by default.
 .TP
 .B --data_validation_debug
-Enable verbose debug output for data validation.
-Shows per-validator thread stats, marker distribution, CPU pinning,
-SIMD path selection, and mismatch classification details.
+Enable verbose debug output for async data validation.
+Shows the derived geometry, per-validator thread stats, marker distribution,
+CPU placement, scan path selection, and mismatch classification details.
+.br
+Host validator threads need no configuration: each takes a CPU of its own
+from the set this process may use (so taskset, numactl, cgroup cpusets and MPI
+binding are honoured), preferring the NIC's NUMA node, whole physical cores
+before SMT siblings, and a spread across cache domains. The choice is
+coordinated with other perftest processes on the host through lock files in
+/dev/shm (override the directory with $PERFTEST_LOCK_DIR), so concurrent runs
+do not land on the same CPUs, and the kernel releases a claim if a process
+dies. The target is two threads per QP under WRITE and three under READ, capped
+at 8 (WRITE) or 12 (READ). The actual count is reduced to exclusively claimable
+physical cores from the process affinity mask, with one core reserved for the
+benchmark; validator threads are not stacked on shared CPUs. An idle
+validator backs off in proportion to the gap it has measured between chunks.
 .TP
 .B --use_hugepages
  Use Hugepages instead of contig, memalign allocations.
