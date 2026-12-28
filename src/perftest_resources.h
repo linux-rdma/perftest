@@ -68,6 +68,7 @@
 #include <math.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netdb.h>
@@ -229,8 +230,17 @@ struct cma_node {
 	int connected;
 };
 
+struct comm_deadline {
+	struct timespec warning;
+	struct timespec expires;
+	unsigned int timeout_seconds;
+	int warning_enabled;
+	int enabled;
+};
+
 /* Represents RDMA CM management needed information */
 struct cma {
+	struct comm_deadline connect_deadline;
 	struct rdma_event_channel* channel;
 	struct rdma_addrinfo* rai;
 	struct cma_node* nodes;
@@ -260,6 +270,8 @@ struct dyn_poll_ctx {
 	struct dyn_poll_state state;
 	int stabilization_iters;
 };
+
+struct progress_heartbeat;
 
 struct pingpong_context {
 	struct cma cma_master;
@@ -343,6 +355,7 @@ struct pingpong_context {
 	uint64_t				tail_markers_offset;    /* Offset to tail markers (64-byte aligned) */
 	uint64_t				recv_slots_offset;      /* Offset to recv slots (64-byte aligned) */
 	uint64_t				atomic_returns_offset;  /* Offset to atomic return values area (64-byte aligned) */
+	struct progress_heartbeat		*heartbeat;
 	#ifdef HAVE_CC_UNPROTECTED_ALLOC
 	struct ibv_buf				**ibv_buf;
 	#endif

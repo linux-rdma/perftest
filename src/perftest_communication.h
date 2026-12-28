@@ -43,6 +43,7 @@
 #include <infiniband/verbs.h>
 #include <rdma/rdma_cma.h>
 #include "perftest_resources.h"
+#include "perftest_heartbeat.h"
 
 #if defined(HAVE_MLX5DV)
 #include <infiniband/mlx5dv.h>
@@ -84,7 +85,8 @@
 #define SYNC_SPEC_ID	 (5)
 #define KV_BUF_SIZE	 (2048)
 
-#define MAX_TIMEOUT_ITER (30000) /* Max iterations to wait for client to poll cq during handshake. */
+#define COMM_EXCHANGE_WARNING_SEC 300
+#define COMM_EXCHANGE_TIMEOUT_SEC 600
 
 #define KEY_PRINT_FMT "%04x:%04x:%06x:%06x:%08x:%016llx:%08x"
 #define KEY_PRINT_FMT_DV "%04x:%04x:%06x:%06x:%08x:%016llx:%016llx:%08x"
@@ -112,9 +114,15 @@
 #define PERF_RAW_MGID_FMT " %s: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x\n"
 
 struct perftest_comm {
+	struct progress_heartbeat  heartbeat;
 	struct pingpong_context    *rdma_ctx;
 	struct counter_context     *counter_ctx;
 	struct perftest_parameters *rdma_params;
+};
+
+enum comm_handshake_role {
+	COMM_HANDSHAKE_SETUP,
+	COMM_HANDSHAKE_TERMINAL,
 };
 
 /* bswap_double
@@ -264,6 +272,16 @@ int ctx_hand_shake(struct perftest_comm *comm,
 		struct pingpong_dest *my_dest,
 		struct pingpong_dest *rem_dest);
 
+int ctx_hand_shake_timeout(struct perftest_comm *comm,
+		struct pingpong_dest *my_dest,
+		struct pingpong_dest *rem_dest,
+		enum comm_handshake_role role,
+		unsigned int timeout_seconds);
+
+int ctx_hand_shake_terminal(struct perftest_comm *comm,
+		struct pingpong_dest *my_dest,
+		struct pingpong_dest *rem_dest);
+
 
 
 /* ctx_print_pingpong_data.
@@ -302,10 +320,7 @@ int ctx_close_connection(struct perftest_comm *comm,
  *
  * Description :
  *
- *  Exchanging data between
- *  a server and client after performing ctx_server/client_connect.
- *  The method fills in rem_data the remote machine data , and passed the data
- *  in my_dest to other machine.
+ *  Exchange setup data within one deadline for both directions.
  *
  * Parameters :
  *
@@ -385,6 +400,8 @@ int rdma_write_data(void *data,	struct perftest_comm *comm, int size);
  * Return Value : 0 upon success. -1 if it fails.
  */
 int rdma_read_data(void *data, struct perftest_comm *comm, int size);
+int ctx_xchg_data_chunked(struct perftest_comm *comm, void *my_data,
+		size_t my_size, void **out_rem_data, size_t *out_rem_size);
 
 /* ctx_xchg_data .
  *

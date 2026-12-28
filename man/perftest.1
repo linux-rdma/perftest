@@ -115,6 +115,16 @@ many different options and modes.
 .B -D, --duration
  Run test for a customized period of seconds.
 .TP
+.B --progress_heartbeat
+ Detect stalled peers during polling READ, WRITE and ATOMIC bandwidth
+ tests. Both peers must enable this option and agree on the timeout.
+ Without it a passive peer can wait indefinitely for the test to finish.
+.TP
+.B --progress_timeout=<seconds>
+ Set the progress timeout (default 180, minimum 3). Peer checks allow
+ two extra heartbeat intervals. Each interval is one third of the timeout
+ rounded down to whole seconds and limited to one through five seconds.
+.TP
 .B -e, --events
  Sleep on CQ events (default poll).
  Not relevant for Write and RawEth.
