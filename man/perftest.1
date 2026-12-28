@@ -453,6 +453,12 @@ many different options and modes.
  Not relevant for raw_ethernet_fs_rate.
  System support required.
 .TP
+.B --rocm_mem_type=<device|fine|host|managed>
+ Set the ROCm allocation type: device (hipMalloc, default), fine (fine-grained device memory), host (pinned host-mapped memory) or managed (hipMallocManaged).
+ The host and managed types cannot be exported as DMA-BUF, so they cannot be combined with --use_rocm_dmabuf.
+ Requires --use_rocm or --use_rocm_bus_id.
+ Not relevant for raw_ethernet_fs_rate.
+.TP
 .B --use_mlu=<mlu device id>
  Use MLU specific device for HW accelerator direct RDMA testing.
  System support required.
