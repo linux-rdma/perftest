@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
  * Copyright (c) 2026 Shanghai Biren Technology Co., Ltd. All rights reserved.
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #include <stdio.h>
@@ -261,6 +262,7 @@ struct memory_ctx *supa_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = supa_memory_copy_host_buffer;
 	ctx->base.copy_buffer_to_host = supa_memory_copy_host_buffer;
 	ctx->base.copy_buffer_to_buffer = supa_memory_copy_buffer_to_buffer;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_non_direct_access;
 	ctx->device_id = params->supa_device_id;
 	ctx->device_bus_id = params->supa_device_bus_id;
 	ctx->use_dmabuf = params->use_supa_dmabuf;

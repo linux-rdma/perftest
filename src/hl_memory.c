@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * Copyright 2023 Amazon.com, Inc. or its affiliates. All rights reserved.
+ * Copyright 2023-2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #include <stdio.h>
@@ -182,6 +182,7 @@ struct memory_ctx *hl_memory_create(struct perftest_parameters *params)
     ctx->base.copy_host_to_buffer = memcpy;
     ctx->base.copy_buffer_to_host = memcpy;
     ctx->base.copy_buffer_to_buffer = memcpy;
+    ctx->base.compare_host_and_buffer = compare_host_and_buffer_direct_access;
     ctx->device_bus_id = params->hl_device_bus_id;
     return &ctx->base;
 }

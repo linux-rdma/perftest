@@ -216,6 +216,7 @@ struct memory_ctx *host_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = memcpy;
 	ctx->base.copy_buffer_to_host = memcpy;
 	ctx->base.copy_buffer_to_buffer = memcpy;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_direct_access;
 	ctx->base.validation_init = host_validation_init;
 	ctx->base.validation_start = host_validation_start;
 	ctx->base.validation_stop = host_validation_stop;

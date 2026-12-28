@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All rights reserved.
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -240,6 +243,7 @@ struct memory_ctx *opencl_memory_create(struct perftest_parameters *params) {
 	ctx->base.copy_host_to_buffer = memcpy;
 	ctx->base.copy_buffer_to_host = memcpy;
 	ctx->base.copy_buffer_to_buffer = memcpy;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_direct_access;
 	ctx->device_ix = params->opencl_device_id;
 	ctx->platform_ix = params->opencl_platform_id;
 	ctx->gpu_touch = params->gpu_touch;

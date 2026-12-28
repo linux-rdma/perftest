@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
  * Copyright 2026 Moore Threads Technology Co. Ltd. All rights reserved.
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All rights reserved.
  */
 
 #include <stdio.h>
@@ -321,6 +322,7 @@ struct memory_ctx *musa_memory_create(struct perftest_parameters *params)
 	ctx->base.copy_host_to_buffer = musa_memory_copy_host_buffer;
 	ctx->base.copy_buffer_to_host = musa_memory_copy_host_buffer;
 	ctx->base.copy_buffer_to_buffer = musa_memory_copy_buffer_to_buffer;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_non_direct_access;
 	ctx->device_id = params->musa_device_id;
 	ctx->device_bus_id = params->musa_device_bus_id;
 	ctx->use_dmabuf = params->use_musa_dmabuf;

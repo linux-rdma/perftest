@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All rights reserved.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,6 +179,7 @@ struct memory_ctx *dm_memory_create(struct perftest_parameters *params)
 	ctx->base.copy_host_to_buffer = dm_memory_copy_host_to_buffer;
 	ctx->base.copy_buffer_to_host = dm_memory_copy_buffer_to_host;
 	ctx->base.copy_buffer_to_buffer = dm_memory_copy_buffer_to_buffer;
+	ctx->base.compare_host_and_buffer = compare_host_and_buffer_non_direct_access;
 	ctx->ib_devname = params->dm_ib_devname;
 	ctx->use_dmabuf = params->use_ib_dm_dmabuf;
 	ctx->output = params->output;
