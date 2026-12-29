@@ -5133,7 +5133,7 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 						qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
 
 						if (wc[i].status != IBV_WC_SUCCESS) {
-							NOTIFY_COMP_ERROR_SEND(wc[i],totscnt,totccnt);
+							NOTIFY_COMP_ERROR_SEND(user_param, wc[i],totscnt,totccnt);
 							return_value = FAILURE;
 							goto cleaning;
 						}
@@ -5423,7 +5423,7 @@ int run_iter_bw_dv(struct pingpong_context *ctx, struct perftest_parameters *use
 					qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
 
 					if (wc[i].status != IBV_WC_SUCCESS) {
-						NOTIFY_COMP_ERROR_SEND(wc[i], totscnt, totccnt);
+						NOTIFY_COMP_ERROR_SEND(user_param, wc[i], totscnt, totccnt);
 						return_value = FAILURE;
 						goto cleaning;
 					}
@@ -5610,7 +5610,7 @@ int run_iter_bw_server(struct pingpong_context *ctx, struct perftest_parameters 
 				for (i = 0; i < ne; i++) {
 					qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
 					if (wc[i].status != IBV_WC_SUCCESS) {
-						NOTIFY_COMP_ERROR_RECV(wc[i],rcnt_for_qp[qp_index]);
+						NOTIFY_COMP_ERROR_RECV(user_param, wc[i],rcnt_for_qp[qp_index]);
 						return_value = FAILURE;
 						goto cleaning;
 					}
@@ -5923,7 +5923,7 @@ int run_iter_bw_infinitely(struct pingpong_context *ctx,struct perftest_paramete
 				for (i = 0; i < ne; i++) {
 					qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
 					if (wc[i].status != IBV_WC_SUCCESS) {
-						NOTIFY_COMP_ERROR_SEND(wc[i],ctx->scnt[qp_index],ctx->scnt[qp_index]);
+						NOTIFY_COMP_ERROR_SEND(user_param, wc[i],ctx->scnt[qp_index],ctx->scnt[qp_index]);
 						return_value = FAILURE;
 						goto cleaning;
 					}
@@ -6334,7 +6334,7 @@ int run_iter_bi(struct pingpong_context *ctx,
 			for (i = 0; i < recv_ne; i++) {
 				qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
 				if (wc[i].status != IBV_WC_SUCCESS) {
-					NOTIFY_COMP_ERROR_RECV(wc[i],totrcnt);
+					NOTIFY_COMP_ERROR_RECV(user_param, wc[i],totrcnt);
 					return_value = FAILURE;
 					goto cleaning;
 				}
@@ -6468,7 +6468,7 @@ int run_iter_bi(struct pingpong_context *ctx,
 		if (send_ne > 0) {
 			for (i = 0; i < send_ne; i++) {
 				if (wc_tx[i].status != IBV_WC_SUCCESS) {
-					NOTIFY_COMP_ERROR_SEND(wc_tx[i],totscnt,totccnt);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc_tx[i],totscnt,totccnt);
 					return_value = FAILURE;
 					goto cleaning;
 				}
@@ -6643,7 +6643,7 @@ int run_iter_lat_write(struct pingpong_context *ctx,struct perftest_parameters *
 
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
-					NOTIFY_COMP_ERROR_SEND(wc,scnt,ccnt);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,ccnt);
 					return 1;
 				}
 
@@ -6707,7 +6707,7 @@ int run_iter_lat_write_imm(struct pingpong_context *ctx,struct perftest_paramete
 			if (ne > 0) {
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
-					NOTIFY_COMP_ERROR_SEND(wc,scnt,ccnt);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,ccnt);
 					return FAILURE;
 				}
 
@@ -6786,7 +6786,7 @@ int run_iter_lat_write_imm(struct pingpong_context *ctx,struct perftest_paramete
 
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
-					NOTIFY_COMP_ERROR_SEND(wc,scnt,ccnt);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,ccnt);
 					return 1;
 				}
 
@@ -7125,7 +7125,7 @@ int run_iter_lat_write_infinitely(struct pingpong_context *ctx,struct perftest_p
 
 			if (wc.status != IBV_WC_SUCCESS) {
 				//coverity[uninit_use_in_call]
-				NOTIFY_COMP_ERROR_SEND(wc,scnt,user_param->iters);
+				NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,user_param->iters);
 				return_value = 1;
 				break;
 			}
@@ -7191,7 +7191,7 @@ int run_iter_lat_write_imm_infinitely(struct pingpong_context *ctx,struct perfte
 			if (ne > 0) {
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
-					NOTIFY_COMP_ERROR_SEND(wc,scnt,user_param->iters);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,user_param->iters);
 					return_value = FAILURE;
 					break;
 				}
@@ -7251,7 +7251,7 @@ int run_iter_lat_write_imm_infinitely(struct pingpong_context *ctx,struct perfte
 
 			if (wc.status != IBV_WC_SUCCESS) {
 				//coverity[uninit_use_in_call]
-				NOTIFY_COMP_ERROR_SEND(wc,scnt,user_param->iters);
+				NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,user_param->iters);
 				return_value = 1;
 				break;
 			}
@@ -7327,7 +7327,7 @@ int run_iter_lat(struct pingpong_context *ctx,struct perftest_parameters *user_p
 			if(ne > 0) {
 				if (wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
-					NOTIFY_COMP_ERROR_SEND(wc,scnt,scnt);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc,scnt,scnt);
 					return 1;
 				}
 				if (user_param->test_type==DURATION && user_param->state == SAMPLE_STATE)
@@ -7416,7 +7416,7 @@ int run_iter_lat_send(struct pingpong_context *ctx,struct perftest_parameters *u
 
 					if (wc.status != IBV_WC_SUCCESS) {
 						//coverity[uninit_use_in_call]
-						NOTIFY_COMP_ERROR_RECV(wc,rcnt);
+						NOTIFY_COMP_ERROR_RECV(user_param, wc,rcnt);
 						return FAILURE;
 					}
 
@@ -7534,7 +7534,7 @@ int run_iter_lat_send(struct pingpong_context *ctx,struct perftest_parameters *u
 
 				if (s_wc.status != IBV_WC_SUCCESS) {
 					//coverity[uninit_use_in_call]
-					NOTIFY_COMP_ERROR_SEND(s_wc,scnt,scnt)
+					NOTIFY_COMP_ERROR_SEND(user_param, s_wc,scnt,scnt)
 						return 1;
 				}
 				poll = 0;
@@ -7584,7 +7584,7 @@ int run_iter_lat_burst_server(struct pingpong_context *ctx, struct perftest_para
 			for (i = 0; i < ne; i++) {
 				qp_index = (int)get_wr_id_qp_index(wc[i].wr_id);
 				if (wc[i].status != IBV_WC_SUCCESS) {
-					NOTIFY_COMP_ERROR_RECV(wc[i], rcnt);
+					NOTIFY_COMP_ERROR_RECV(user_param, wc[i], rcnt);
 					free(wc);
 					return FAILURE;
 				}
@@ -7629,7 +7629,7 @@ int run_iter_lat_burst_server(struct pingpong_context *ctx, struct perftest_para
 		if (ne > 0) {
 			for (i = 0; i < ne; i++) {
 				if (wc[i].status != IBV_WC_SUCCESS) {
-					NOTIFY_COMP_ERROR_SEND(wc[i], scnt, ccnt);
+					NOTIFY_COMP_ERROR_SEND(user_param, wc[i], scnt, ccnt);
 					free(wc);
 					return FAILURE;
 				}
@@ -7765,7 +7765,7 @@ polling:
 					user_param->tcompleted[totrcnt] = get_cycles();
 					totrcnt++;
 					if (wc[i].status != IBV_WC_SUCCESS) {
-						NOTIFY_COMP_ERROR_SEND(wc[i], totscnt, totccnt);
+						NOTIFY_COMP_ERROR_SEND(user_param, wc[i], totscnt, totccnt);
 						return_value = FAILURE;
 						goto cleaning;
 					}
@@ -7799,7 +7799,7 @@ polling:
 			if (ns > 0) {
 				for (i = 0; i < ns; i++) {
 					if (wc[i].status != IBV_WC_SUCCESS) {
-						NOTIFY_COMP_ERROR_SEND(wc[i], totscnt, totccnt);
+						NOTIFY_COMP_ERROR_SEND(user_param, wc[i], totscnt, totccnt);
 						return_value = FAILURE ;
 						goto cleaning;
 					}

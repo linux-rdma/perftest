@@ -89,6 +89,13 @@ git clone <URL>, In our situation its --> git clone https://github.com/linux-rdm
   The --run_infinitely flag instructs the program to run until interrupted by
   the user, and print the measured bandwidth every 5 seconds. 
 
+- With --out_json, error reporting is best effort. A finite test that stops
+  with "Completion with error at client" or "Completion with error at server"
+  reports wc_status, wr_id and vendor_err. TCP client setup that ends with a
+  failed connect() reports connect_errno. An error report replaces the
+  contents of the report file. Other failures may leave an earlier report
+  or no file. Use a fresh output path and check the exit status first.
+
 - ib_write_lat accepts --run_infinitely for WRITE and WRITE_IMM. Every -D
   seconds (5 by default), it prints interval latency and transaction rate to
   stdout from a separate thread. There is no final report and --out_json is
