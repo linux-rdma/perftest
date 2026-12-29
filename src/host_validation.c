@@ -81,6 +81,7 @@
  * can select an instruction set per function; configure checks the latter.
  */
 #if (defined(__x86_64__) || defined(__i386__)) && defined(HAVE_SIMD_TARGET_ATTR)
+#include <cpuid.h>
 #define DV_HAVE_AVX2_KERNEL 1
 #endif
 
@@ -206,17 +207,41 @@ static const struct dv_simd dv_simd_v8     = { "avx2", 8, dv_sieve_v8 };
  */
 static const struct dv_simd *dv_simd = &dv_simd_scalar;
 
+#ifdef DV_HAVE_AVX2_KERNEL
+/* GCC 8.5 can report neither AVX2 nor SSE2 on Hygon CPUs. */
+static int dv_check_avx2_cpuid(void)
+{
+	unsigned int eax, ebx, ecx, edx;
+
+	if (__get_cpuid_max(0, NULL) < 7)
+		return 0;
+	__cpuid(1, eax, ebx, ecx, edx);
+	if (!(ecx & bit_AVX) || !(ecx & bit_OSXSAVE))
+		return 0;
+	__cpuid_count(7, 0, eax, ebx, ecx, edx);
+	if (!(ebx & bit_AVX2))
+		return 0;
+
+	/* XCR0 must enable both XMM and YMM state. */
+	__asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+	return (eax & 0x6) == 0x6;
+}
+#endif
+
 static const struct dv_simd *dv_simd_detect(void)
 {
 #if defined(__x86_64__) || defined(__i386__)
 	__builtin_cpu_init();
 #ifdef DV_HAVE_AVX2_KERNEL
-	if (__builtin_cpu_supports("avx2"))
+	if (__builtin_cpu_supports("avx2") || dv_check_avx2_cpuid())
 		return &dv_simd_v8;
 #endif
-	if (__builtin_cpu_supports("sse2"))
-		return &dv_simd_v4;
-	return &dv_simd_scalar;
+#ifdef __i386__
+	if (!__builtin_cpu_supports("sse2"))
+		return &dv_simd_scalar;
+#endif
+	/* SSE2 is part of the x86-64 baseline. */
+	return &dv_simd_v4;
 #elif defined(__aarch64__)
 	/* Advanced SIMD is architectural on AArch64. */
 	return &dv_simd_v4;
