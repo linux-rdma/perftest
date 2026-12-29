@@ -40,6 +40,9 @@ noinst_HEADERS = src/get_clock.h src/perftest_communication.h src/perftest_negot
 noinst_HEADERS += src/rocm_kernels.h
 EXTRA_DIST = src/rocm_kernels.hip
 
+libperftest_a_SOURCES += src/qp_histogram.c
+noinst_HEADERS += src/qp_histogram.h
+
 AM_CFLAGS =
 
 if CUDA
