@@ -1901,6 +1901,10 @@ static int check_odp_transport_caps(struct perftest_parameters *user_param, uint
 	VerbType verb = user_param->verb;
 	MachineType machine = user_param->machine;
 	int duplex = user_param->duplex;
+	uint32_t recv_caps = IBV_ODP_SUPPORT_RECV;
+#ifdef HAVE_ODP_SRQ_RECV
+	recv_caps |= IBV_ODP_SUPPORT_SRQ_RECV;
+#endif
 
 	if ((verb == SEND || verb == SEND_IMM) && duplex == OFF && machine == CLIENT) {
 		if (!(caps & IBV_ODP_SUPPORT_SEND)) {
@@ -1908,13 +1912,13 @@ static int check_odp_transport_caps(struct perftest_parameters *user_param, uint
 			return 0;
 		}
 	} else if ((verb == SEND || verb == SEND_IMM) && duplex == OFF && machine == SERVER) {
-		if (!(caps & (IBV_ODP_SUPPORT_RECV | IBV_ODP_SUPPORT_SRQ_RECV))) {
+		if (!(caps & recv_caps)) {
 			fprintf(stderr, " ODP Recv is not supported for %s transport.\n", conn_str[conn]);
 			return 0;
 		}
 	} else if ((verb == SEND || verb == SEND_IMM) && duplex == ON) {
 		if (!(caps & IBV_ODP_SUPPORT_SEND &&
-		      caps & (IBV_ODP_SUPPORT_RECV | IBV_ODP_SUPPORT_SRQ_RECV))) {
+		      caps & recv_caps)) {
 			fprintf(stderr, " ODP bidirectional Send is not supported for %s transport.\n", conn_str[conn]);
 			return 0;
 		}
@@ -1966,8 +1970,13 @@ static int check_odp_support(struct pingpong_context *ctx, struct perftest_param
 		break;
 
 	case XRC:
+#ifdef HAVE_XRC_ODP_CAPS
 		if ( !check_odp_transport_caps(user_param, dattr.xrc_odp_caps) )
 			return 0;
+#else
+		fprintf(stderr, " ODP is not available on XRC transport.\n");
+		return 0;
+#endif
 		break;
 
 	case DC:
@@ -2055,13 +2064,18 @@ int create_reg_cqs(struct pingpong_context *ctx,
 		.comp_vector = user_param->eq_num,
 	};
 
-	if (ctx->pad != ctx->pd) {
+	int cq_uses_pad = 0;
+
+#ifdef HAVE_CQ_EX_PD
+	cq_uses_pad = ctx->pad != ctx->pd;
+	if (cq_uses_pad) {
 		send_cq_attr.parent_domain = ctx->pad;
 		send_cq_attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
 	}
+#endif
 	ctx->send_cq = ibv_cq_ex_to_cq(ibv_create_cq_ex(ctx->context, &send_cq_attr));
 	if (!ctx->send_cq) {
-		if (ctx->pad == ctx->pd && errno == EOPNOTSUPP)
+		if (!cq_uses_pad && errno == EOPNOTSUPP)
 			goto cq_ex_not_supported;
 		fprintf(stderr, "Couldn't create CQ\n");
 		return FAILURE;
@@ -2074,10 +2088,12 @@ int create_reg_cqs(struct pingpong_context *ctx,
 			.channel = ctx->recv_channel,
 			.comp_vector = user_param->eq_num,
 		};
-		if (ctx->pad != ctx->pd) {
+#ifdef HAVE_CQ_EX_PD
+		if (cq_uses_pad) {
 			recv_cq_attr.parent_domain = ctx->pad;
 			recv_cq_attr.comp_mask = IBV_CQ_INIT_ATTR_MASK_PD;
 		}
+#endif
 		ctx->recv_cq = ibv_cq_ex_to_cq(ibv_create_cq_ex(ctx->context, &recv_cq_attr));
 		if (!ctx->recv_cq) {
 			fprintf(stderr, "Couldn't create a receiver CQ\n");

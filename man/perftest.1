@@ -226,6 +226,10 @@ many different options and modes.
 .TP
 .B -u, --qp-timeout=<timeout>
  QP timeout, timeout value is 4 usec * 2 ^(timeout), default 14.
+If the rdma-core headers lack the RDMA CM ACK timeout option,
+perftest rejects \-u with \-R.
+Omit \-u to use the CM default in that case.
+With \-z alone, the benchmark uses regular QPs and still accepts \-u.
 .TP
 .B -U, --report-unsorted
  (implies -H) print out unsorted results (default sorted).

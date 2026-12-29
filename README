@@ -170,6 +170,8 @@ Common Options to all tests:
   -F, --CPU-freq			Do not fail even if cpufreq_ondemand module
   -I, --inline_size=<size>		Max size of message to be sent in inline mode
   -u, --qp-timeout=<timeout>		QP timeout = (4 uSec)*(2^timeout) (default: 14)
+					Without RDMA CM ACK timeout support,
+					-R uses the CM default and rejects -u.
   -S, --sl=<sl>				Service Level (default 0)
   -r, --rx-depth=<dep>			Receive queue depth (default 600)
 

@@ -1167,11 +1167,13 @@ int rdma_client_connect(struct pingpong_context *ctx,struct perftest_parameters 
 		}
 	}
 
+#ifdef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
 	if (rdma_set_option(ctx->cm_id, RDMA_OPTION_ID, RDMA_OPTION_ID_ACK_TIMEOUT,
 			    &user_param->qp_timeout, sizeof(uint8_t))) {
 		fprintf(stderr, " Set RDMA-CM Ack timeout option failed: %d\n", event->event);
 		return FAILURE;
 	}
+#endif
 
 	while (1) {
 
@@ -1414,11 +1416,13 @@ int rdma_server_connect(struct pingpong_context *ctx,
 		}
 	}
 
+#ifdef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
 	if (rdma_set_option(ctx->cm_id, RDMA_OPTION_ID, RDMA_OPTION_ID_ACK_TIMEOUT,
 			    &user_param->qp_timeout, sizeof(uint8_t))) {
 		fprintf(stderr, " Set RDMA-CM Ack timeout option failed: %d\n", event->event);
 		return FAILURE;
 	}
+#endif
 
 	if (rdma_accept(ctx->cm_id, &conn_param)) {
 		fprintf(stderr, "Function rdma_accept failed\n");
@@ -2526,6 +2530,7 @@ int rdma_cm_address_handler(struct pingpong_context *ctx,
 		}
 	}
 
+#ifdef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
 	if (user_param->connection_type == RC) {
 		rc = rdma_set_option(cma_id, RDMA_OPTION_ID, RDMA_OPTION_ID_ACK_TIMEOUT,
 					&user_param->qp_timeout, sizeof(uint8_t));
@@ -2535,6 +2540,7 @@ int rdma_cm_address_handler(struct pingpong_context *ctx,
 			goto error;
 		}
 	}
+#endif
 
 	rc = rdma_resolve_route(cma_id, 2000);
 	if (rc) {
@@ -2692,6 +2698,7 @@ int rdma_cm_connection_request_handler(struct pingpong_context *ctx,
 		goto error_2;
 	}
 
+#ifdef HAVE_RDMA_OPTION_ID_ACK_TIMEOUT
 	if (user_param->connection_type == RC) {
 		rc = rdma_set_option(ctx->cm_id, RDMA_OPTION_ID,
 					RDMA_OPTION_ID_ACK_TIMEOUT,
@@ -2701,6 +2708,7 @@ int rdma_cm_connection_request_handler(struct pingpong_context *ctx,
 			goto error_2;
 		}
 	}
+#endif
 
 	rc = rdma_accept(ctx->cm_id, &conn_param);
 	if (rc) {
