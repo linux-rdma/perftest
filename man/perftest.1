@@ -123,8 +123,9 @@ many different options and modes.
  Set <completion vector> used for events.
  Not relevant for Write and RawEth.
 .TP
-.B -f, --margin
- measure results within margins. (default=2sec).
+.B -f, --margin=<sec>
+Exclude this many seconds at each end of a duration test.
+The default is one quarter of the duration, rounded down to whole seconds.
 .TP
 .B -F, --CPU-freq
  Do not show a warning even if cpufreq_ondemand module is loaded, and cpu-freq is not on max.
@@ -192,9 +193,23 @@ many different options and modes.
  In raw_ethernet_bw, the number of sending QPs and the multiplier for expected aggregate receives; both endpoints must use the same value. See raw_ethernet_bw receive steering.
  Relevant only for bandwidth.
 .TP
-.B -Q, --cq-mod
- Generate Cqe only after <--cq-mod> completion.
- Relevant only for bandwidth.
+.B -Q, --cq-mod=<N>
+Request a send completion every N work requests in bandwidth tests.
+In RC duration tests, ib_read_bw defaults to 100 for messages up to
+8192 bytes and 1 for larger messages.
+Without an explicit \-Q, a post list longer than one sets the interval
+to the list length even for large messages.
+The interval is capped at the TX depth.
+If the post list has more than one entry, its length must be a multiple
+of the effective interval.
+.IP
+In duration mode with an interval greater than one, ib_read_bw finishes
+each QP's current group and waits for outstanding READs before starting
+and ending the sample.
+The measured time includes the final drain and can exceed the nominal
+sample length.
+Each boundary has a 120-second timeout across all QPs.
+This does not apply to asynchronous data validation.
 .TP
 .B --cqe_poll
  Number of CQEs polled per iteration
@@ -327,6 +342,7 @@ many different options and modes.
 .TP
 .B --perform_warm_up
  Perform some iterations before start measuring in order to warming-up memory cache.
+ For READs, allow up to 120 seconds per QP to drain warmup completions.
  Not relevant for raw_ethernet_fs_rate.
 .TP
 .B --pkey_index=<pkey index>

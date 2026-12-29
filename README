@@ -89,6 +89,18 @@ git clone <URL>, In our situation its --> git clone https://github.com/linux-rdm
   The --run_infinitely flag instructs the program to run until interrupted by
   the user, and print the measured bandwidth every 5 seconds. 
 
+- For ib_read_bw -D over RC, the default CQ moderation interval is 100 for
+  messages up to 8 KiB and 1 for larger messages. A post list longer than
+  one sets the interval to the list length unless you specify -Q. For
+  example, -s 65536 requests a completion for every READ, while adding
+  -Q 16 or -l 16 requests one for every 16 READs at the default TX depth.
+
+  With an interval greater than one, ib_read_bw finishes each QP's current
+  group and drains outstanding READs before starting and ending the sample.
+  The measured time includes the final drain and can exceed the nominal
+  sample length. This applies to duration tests without asynchronous data
+  validation.
+
 - ib_write_lat accepts --run_infinitely for WRITE and WRITE_IMM. Every -D
   seconds (5 by default), it prints interval latency and transaction rate to
   stdout from a separate thread. There is no final report and --out_json is
@@ -185,11 +197,11 @@ Options for BW tests:
 
   -b, --bidirectional			Measure bidirectional bandwidth (default uni)
   -N, --no peak-bw			Cancel peak-bw calculation (default with peak-bw)
-  -Q, --cq-mod				Generate Cqe only after <cq-mod> completion
+  -Q, --cq-mod=<N>			Request a send completion every N work requests
   -t, --tx-depth=<dep>			Size of tx queue (default: 128)
   -O, --dualport			Run test in dual-port mode (2 QPs). Both ports must be active (default OFF)
   -D, --duration=<sec> 			Run test for <sec> period of seconds
-  -f, --margin=<sec> 			When in Duration, measure results within margins (default: 2)
+  -f, --margin=<sec>			Exclude this many seconds at each end (default is duration / 4, rounded down)
   -l, --post_list=<list size>		Post list of send WQEs of <list size> size (instead of single post)
       --recv_post_list=<list size>	Post list of receive WQEs of <list size> size (instead of single post)
   -q, --qp=<num of qp's>		Num of QPs running in the process (default: 1)
