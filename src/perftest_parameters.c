@@ -1450,7 +1450,7 @@ void  get_gbps_str_by_ibv_rate(char *rate_input_value, int *rate)
  *
  ******************************************************************************/
 
-void flow_rules_force_dependecies(struct perftest_parameters *user_param)
+void flow_rules_force_dependencies(struct perftest_parameters *user_param)
 {
 	if (user_param->flows != DEF_FLOWS) {
 		if (user_param->is_server_port == OFF) {
@@ -1485,7 +1485,7 @@ void flow_rules_force_dependecies(struct perftest_parameters *user_param)
 /******************************************************************************
  *
  ******************************************************************************/
-static void force_dependecies(struct perftest_parameters *user_param)
+static void force_dependencies(struct perftest_parameters *user_param)
 {
 	int rx_depth_rounded_up = 0;
 	/*Additional configuration and assignments.*/
@@ -2003,7 +2003,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
-		flow_rules_force_dependecies(user_param);
+		flow_rules_force_dependencies(user_param);
 	}
 
 	if (user_param->use_mcg &&  user_param->gid_index == -1) {
@@ -4833,7 +4833,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			user_param->machine = SERVER;
 	}
 	set_raw_eth_parameters(user_param);
-	force_dependecies(user_param);
+	force_dependencies(user_param);
 	return 0;
 }
 
