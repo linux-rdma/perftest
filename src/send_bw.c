@@ -564,10 +564,10 @@ int main(int argc, char *argv[])
 		}
 	} else if (user_param.test_method == RUN_INFINITELY) {
 
-		if (user_param.machine == CLIENT)
+		if (user_param.machine == CLIENT || user_param.duplex)
 			ctx_set_send_wqes(&ctx,&user_param,rem_dest);
 
-		else if (user_param.machine == SERVER) {
+		if (user_param.machine == SERVER || user_param.duplex) {
 			if (ctx_set_recv_wqes(&ctx,&user_param)) {
 				fprintf(stderr," Failed to post receive recv_wqes\n");
 				goto destroy_context;
@@ -581,7 +581,12 @@ int main(int argc, char *argv[])
 			}
 		}
 
-		if (user_param.machine == CLIENT) {
+		if (user_param.duplex) {
+			if (run_iter_bw_bi_infinitely(&ctx, &user_param)) {
+				fprintf(stderr, "Duplex SEND failed\n");
+				goto destroy_context;
+			}
+		} else if (user_param.machine == CLIENT) {
 			if(run_iter_bw_infinitely(&ctx,&user_param)) {
 				fprintf(stderr," Error occurred while running infinitely! aborting ...\n");
 				goto destroy_context;
