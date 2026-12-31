@@ -106,6 +106,7 @@ struct ValidationContext;
 #define DEFF_QKEY		(0x11111111)
 
 #define ERROR_MSG_SIZE (128)
+#define PERFTEST_RDMA_CM_PRIVATE_DATA_MAX	(180)
 
 #ifdef HAVE_XRCD
 #define SERVER_FD "/tmp/xrc_domain_server"
@@ -234,9 +235,13 @@ struct cma {
 	struct rdma_event_channel* channel;
 	struct rdma_addrinfo* rai;
 	struct cma_node* nodes;
+	uint64_t setup_token;
+	uint8_t setup_private_data[PERFTEST_RDMA_CM_PRIVATE_DATA_MAX];
+	uint8_t setup_private_data_len;
 	int connection_index;
 	int connects_left;
 	int disconnects_left;
+	int setup_token_valid;
 };
 
 /* Dynamic CQE polling configuration */

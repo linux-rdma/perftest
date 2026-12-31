@@ -9,6 +9,8 @@
 #endif
 #include <infiniband/verbs.h>
 
+#include <time.h>
+#include <unistd.h>
 #include "perftest_negotiation.h"
 
 #ifdef HAVE_MLX5DV
@@ -655,6 +657,20 @@ static int compare_mlx5dv(const char *name, void *local_value, void *remote_valu
 }
 #endif
 
+static uint64_t rdma_cm_make_setup_token(void)
+{
+	struct timespec now;
+	uint64_t token;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return ((uint64_t)getpid() << 32) | 1;
+
+	token = ((uint64_t)now.tv_sec << 32) ^ now.tv_nsec;
+	token ^= (uint64_t)getpid() << 16;
+
+	return token ? token : 1;
+}
+
 /******************************************************************************
  * Public entry point.
  ******************************************************************************/
@@ -705,6 +721,8 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 		.validation_fill = hton_int(user_param->validation_fill),
 		.max_qp_rd_atom = hton_int(dev_attr.max_qp_rd_atom),
 		.tx_depth = hton_int(user_param->tx_depth),
+		.cm_token = user_param->work_rdma_cm ?
+			hton_64(rdma_cm_make_setup_token()) : 0,
 		.duplex = hton_int(user_param->duplex),
 		.dv_ring_chunks =
 			hton_int((int)user_param->dv_ring_chunks_required),
@@ -754,6 +772,7 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 			validation_is_async(user_param->data_validation), NULL),
 		COMPARE(compare, validation_fill, INT, true, ((char *[]){"NONE", "RANDOM", "SERIAL", "PATTERN"})),
 		COMPARE(compare, tx_depth, INT, true, NULL),
+		COMPARE(compare, cm_token, UINT64, false, NULL),
 		COMPARE(compare_max_qp_rd_atom, max_qp_rd_atom, INT, user_param->connection_type != DC, NULL),
 		COMPARE(resolve_validation_ring, dv_ring_chunks, INT,
 			validation_is_async(user_param->data_validation), NULL),
@@ -790,6 +809,14 @@ int negotiate_params(struct pingpong_context *ctx, struct perftest_comm *comm, s
 
 		if (negotiate_params_kv_string(comm, compare_functions, num_compare))
 			return FAILURE;
+	}
+
+	/* Both peers must advertise a token before changing private data. */
+	if (local_params.cm_token && remote_params.cm_token) {
+		ctx->cma_master.setup_token = user_param->machine == SERVER ?
+			ntoh_64(local_params.cm_token) :
+			ntoh_64(remote_params.cm_token);
+		ctx->cma_master.setup_token_valid = 1;
 	}
 
 	/* Compare all parameters */

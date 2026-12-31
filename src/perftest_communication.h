@@ -802,25 +802,6 @@ int rdma_cm_connect_events(struct pingpong_context *ctx,
 int rdma_cm_disconnect_nodes(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param);
 
-/* rdma_cm_server_connection:
-*
-* Description:
-*
-*    Initializes server side RDMA CM connection.
-*    Entry point to the server connection, server will connect and create
-*    all the needed structures for the requested number of QPs(connections).
-*
-* Parameters:
-*
-*    ctx - Application contexts.
-*    user_param - User parameters from the parser.
-*    hints - RDMA address information.
-* Return value:
-*    rc - On success: SUCCESS(0), on failure: FAILURE(1).
-*
-*/
-int rdma_cm_server_connection(struct pingpong_context *ctx,
-		struct perftest_parameters *user_param, struct rdma_addrinfo *hints);
 
 /* _rdma_cm_client_connection:
 *

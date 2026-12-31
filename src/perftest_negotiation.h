@@ -56,6 +56,7 @@ struct perftest_parameters_negotiate {
 	int duration;
 	int use_rdma_cm;
 	int tx_depth;
+	uint64_t cm_token;
 	int use_write_with_imm;
 	int no_enhanced_reorder;
 	int sig_offload;
