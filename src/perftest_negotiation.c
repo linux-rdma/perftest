@@ -169,7 +169,7 @@ static int validation_prepare_local_ring(
 		return FAILURE;
 	}
 
-	/* The static depth force_dependecies() derived is known to fit; if
+	/* The static depth force_dependencies() derived is known to fit; if
 	 * the source budget cannot take the full target, settle for the
 	 * deepest ring between the two that it can. */
 	floor_chunks = user_param->dv_geom.chunks_per_qp;
